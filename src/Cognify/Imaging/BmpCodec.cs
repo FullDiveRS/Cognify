@@ -43,40 +43,88 @@ public static class BmpCodec
         return bmp;
     }
 
-    /// <summary>Decodes an uncompressed 24/32-bit BMP into RGB.</summary>
+    /// <summary>Decodes an uncompressed BMP (1/4/8-bit palette, 24 or 32-bit; BITMAPCOREHEADER or BITMAPINFOHEADER and later) into RGB.</summary>
     public static PixelBuffer Decode(byte[] data)
     {
-        if (data.Length < 54 || data[0] != (byte)'B' || data[1] != (byte)'M')
+        if (data.Length < 26 || data[0] != (byte)'B' || data[1] != (byte)'M')
             throw new ImageDecodeException("not a BMP stream");
         int pixelOffset = ReadInt(data, 10);
         int headerSize = ReadInt(data, 14);
-        if (headerSize < 40)
-            throw new ImageDecodeException("unsupported BMP header (need BITMAPINFOHEADER)");
-        int width = ReadInt(data, 18);
-        int rawHeight = ReadInt(data, 22);
-        bool topDown = rawHeight < 0;
+        int width, rawHeight, bpp, compression = 0, colorsUsed = 0, paletteOffset;
+        bool core = headerSize == 12;
+        if (core)
+        {
+            width = ReadU16(data, 18);
+            rawHeight = ReadU16(data, 20);
+            bpp = ReadU16(data, 24);
+            paletteOffset = 26;
+        }
+        else
+        {
+            if (headerSize < 40) throw new ImageDecodeException($"unsupported BMP header size {headerSize}");
+            width = ReadInt(data, 18);
+            rawHeight = ReadInt(data, 22);
+            bpp = ReadU16(data, 28);
+            compression = ReadInt(data, 30);
+            colorsUsed = ReadInt(data, 46);
+            paletteOffset = 14 + headerSize;
+        }
+        bool topDown = !core && rawHeight < 0;
         int height = Math.Abs(rawHeight);
-        int planes = data[26] | (data[27] << 8);
-        int bpp = data[28] | (data[29] << 8);
-        int compression = ReadInt(data, 30);
         if (width < 1 || height < 1)
             throw new ImageDecodeException("empty BMP");
-        if (planes != 1 || (bpp != 24 && bpp != 32) || compression != 0)
-            throw new ImageDecodeException(
-                $"unsupported BMP (bpp {bpp}, compression {compression}) — only uncompressed 24/32-bit");
+        if (bpp is not (1 or 4 or 8 or 24 or 32))
+            throw new ImageDecodeException($"unsupported BMP bit depth {bpp}");
+        if (compression != 0)
+            throw new ImageDecodeException($"unsupported BMP compression {compression} — only uncompressed (BI_RGB)");
+        if (bpp < 24 && pixelOffset < paletteOffset)
+            throw new ImageDecodeException("BMP palette overlaps its pixel data");
 
-        int stride = ((width * bpp / 8) + 3) & ~3;
+        // Colour table: BGRA quads (BITMAPINFOHEADER) or BGR triples (BITMAPCOREHEADER).
+        byte[]? palette = null;
+        if (bpp < 24)
+        {
+            int entrySize = core ? 3 : 4;
+            int entries = colorsUsed > 0 ? colorsUsed : 1 << bpp;
+            if (paletteOffset + (long)entries * entrySize > data.Length)
+                throw new ImageDecodeException("truncated BMP colour table");
+            palette = new byte[entries * 3];
+            for (int i = 0; i < entries; i++)
+            {
+                palette[3 * i] = data[paletteOffset + i * entrySize + 2];
+                palette[3 * i + 1] = data[paletteOffset + i * entrySize + 1];
+                palette[3 * i + 2] = data[paletteOffset + i * entrySize];
+            }
+        }
+
+        int stride = ((width * bpp + 31) / 32) * 4;
         var image = new PixelBuffer(width, height);
         for (int y = 0; y < height; y++)
         {
             int srcRow = pixelOffset + y * stride;
-            if (srcRow + width * (bpp / 8) > data.Length)
+            if (srcRow + stride > data.Length)
                 throw new ImageDecodeException("truncated BMP pixel data");
             int dstY = topDown ? y : height - 1 - y;
             for (int x = 0; x < width; x++)
             {
-                var s = srcRow + x * (bpp / 8);
-                image.SetPixel(x, dstY, data[s + 2], data[s + 1], data[s]);
+                byte r, g, b;
+                if (bpp >= 24)
+                {
+                    int s = srcRow + x * (bpp / 8);
+                    r = data[s + 2];
+                    g = data[s + 1];
+                    b = data[s];
+                }
+                else
+                {
+                    int index = bpp == 8 ? data[srcRow + x]
+                        : (data[srcRow + x * bpp / 8] >> (8 - bpp - (x * bpp & 7))) & ((1 << bpp) - 1);
+                    if (palette is null || index * 3 + 3 > palette.Length) throw new ImageDecodeException("BMP pixel outside its colour table");
+                    r = palette[3 * index];
+                    g = palette[3 * index + 1];
+                    b = palette[3 * index + 2];
+                }
+                image.SetPixel(x, dstY, r, g, b);
             }
         }
         return image;
@@ -84,6 +132,8 @@ public static class BmpCodec
 
     private static int ReadInt(byte[] b, int offset) =>
         b[offset] | (b[offset + 1] << 8) | (b[offset + 2] << 16) | (b[offset + 3] << 24);
+
+    private static int ReadU16(byte[] b, int offset) => b[offset] | (b[offset + 1] << 8);
 
     private static void WriteInt(byte[] b, int offset, int value)
     {

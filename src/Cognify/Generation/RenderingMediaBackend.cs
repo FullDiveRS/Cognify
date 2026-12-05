@@ -8,27 +8,30 @@ namespace Cognify.Generation;
 /// videos, formant-speech WAV, and composed music WAV. Everything is
 /// deterministic per prompt, saved into the <see cref="Store"/> when the
 /// options enable file output, and registered with the <see cref="Phrasebook"/>
-/// transcriber so she can transcribe her own speech back.
+/// transcriber so she can transcribe her own speech back. Sizes, frame rate
+/// and the frame budget come from <see cref="Settings"/>.
 /// </summary>
 public sealed class RenderingMediaBackend : IMediaBackend
 {
-    /// <summary>Default working size for rendered stills.</summary>
+    /// <summary>Default working width for rendered stills.</summary>
     public const int StillWidth = 320;
-    /// <summary>Still height.</summary>
+    /// <summary>Default still height.</summary>
     public const int StillHeight = 240;
-    /// <summary>Frame size used for animations and video.</summary>
+    /// <summary>Default frame width for animations and video.</summary>
     public const int AnimWidth = 160;
-    /// <summary>Animation height.</summary>
+    /// <summary>Default animation height.</summary>
     public const int AnimHeight = 120;
 
     private readonly int _audioRate;
     private readonly bool _saveFiles;
     private readonly SpeechSynthesizer _speech;
     private readonly MusicSynthesizer _music;
-    private readonly object _gate = new();
 
     /// <summary>Where generated files land.</summary>
     public MediaFileStore Store { get; }
+
+    /// <summary>Output sizes, frame rate and frame budget (mutable).</summary>
+    public RenderSettings Settings { get; set; }
 
     /// <summary>The transcriber that learns every spoken clip.</summary>
     public Transcriber Phrasebook { get; } = new();
@@ -38,18 +41,29 @@ public sealed class RenderingMediaBackend : IMediaBackend
 
     /// <summary>Creates the backend.</summary>
     public RenderingMediaBackend(string mediaDirectory = "cognify_media",
-        int audioRate = 16000, bool saveFiles = true)
+        int audioRate = 16000, bool saveFiles = true, RenderSettings? settings = null)
     {
         _audioRate = audioRate;
         _saveFiles = saveFiles;
+        Settings = settings ?? new RenderSettings();
         Store = new MediaFileStore(mediaDirectory);
         _speech = new SpeechSynthesizer(audioRate);
         _music = new MusicSynthesizer(22050);
     }
 
+    /// <summary>Creates the backend from the public generation options.</summary>
+    public static RenderingMediaBackend FromOptions(Cognify.Core.GenerationOptions options)
+    {
+        if (options is null) throw new ArgumentNullException(nameof(options));
+        return new RenderingMediaBackend(options.MediaDirectory,
+            Math.Max(16000, options.SampleRate), options.EnableFileOutput,
+            RenderSettings.FromOptions(options));
+    }
+
     /// <inheritdoc />
     public MediaArtifact Generate(GenerationRequest request)
     {
+        var settings = Settings;
         var artifact = new MediaArtifact
         {
             Type = request.Type,
@@ -61,8 +75,10 @@ public sealed class RenderingMediaBackend : IMediaBackend
         {
             case MediaType.Image:
             {
+                int width = settings.Dimension(request.Width, settings.StillWidth);
+                int height = settings.Dimension(request.Height, settings.StillHeight);
                 var renderer = new SceneRenderer(request.Prompt, artifact.Seed);
-                var image = renderer.RenderStill(request.Prompt, StillWidth, StillHeight);
+                var image = renderer.RenderStill(request.Prompt, width, height);
                 var bytes = PngCodec.Encode(image);
                 artifact.Width = image.Width;
                 artifact.Height = image.Height;
@@ -72,26 +88,28 @@ public sealed class RenderingMediaBackend : IMediaBackend
                 artifact.FileName = MaybeSave("image", artifact.Extension, bytes);
                 artifact.Notes = new[]
                 {
-                    $"PNG still rendered from a {renderer.Mood} '{renderer.Motion}' scene, caption stamped.",
-                    _saveFiles && artifact.FileName.Length > 0
-                        ? $"Saved to {artifact.FileName}."
-                        : "File saving is disabled.",
+                    $"PNG still ({image.Width}x{image.Height}) rendered from a {renderer.Mood} '{renderer.Motion}' scene, caption stamped.",
+                    SaveNote(artifact.FileName),
                 };
                 break;
             }
             case MediaType.Gif:
             {
+                int width = settings.Dimension(request.Width, settings.AnimationWidth);
+                int height = settings.Dimension(request.Height, settings.AnimationHeight);
                 var renderer = new SceneRenderer(request.Prompt, artifact.Seed);
                 double seconds = request.Seconds > 0 ? request.Seconds : 2.4;
-                int frameCount = Math.Clamp((int)(seconds * 10), 4, 48);
+                int delay = settings.GifDelayCentiseconds();
+                double gifFps = 100.0 / delay;
+                int frameCount = settings.FrameCount(seconds, gifFps);
                 var frames = Enumerable.Range(0, frameCount)
-                    .Select(i => renderer.RenderFrame(i / (double)frameCount, AnimWidth, AnimHeight))
+                    .Select(i => renderer.RenderFrame(i / (double)frameCount, width, height))
                     .ToList();
-                var bytes = GifCodec.EncodeAnimation(frames, delayCentiseconds: 10);
-                artifact.Width = AnimWidth;
-                artifact.Height = AnimHeight;
-                artifact.DurationSeconds = frameCount / 10.0;
-                artifact.FramesPerSecond = 10;
+                var bytes = GifCodec.EncodeAnimation(frames, delayCentiseconds: delay);
+                artifact.Width = width;
+                artifact.Height = height;
+                artifact.DurationSeconds = frameCount * delay / 100.0;
+                artifact.FramesPerSecond = (int)Math.Round(gifFps, MidpointRounding.AwayFromZero);
                 artifact.FrameCount = frameCount;
                 artifact.Data = bytes;
                 artifact.SizeBytes = bytes.Length;
@@ -99,26 +117,27 @@ public sealed class RenderingMediaBackend : IMediaBackend
                 artifact.FileName = MaybeSave("animation", artifact.Extension, bytes);
                 artifact.Notes = new[]
                 {
-                    $"Looping animated GIF: {frameCount} frames of a {renderer.Mood} '{renderer.Motion}' scene.",
-                    _saveFiles && artifact.FileName.Length > 0
-                        ? $"Saved to {artifact.FileName}."
-                        : "File saving is disabled.",
+                    $"Looping animated GIF: {frameCount} frames at {gifFps:0.#} fps of a {renderer.Mood} '{renderer.Motion}' scene ({width}x{height}).",
+                    SaveNote(artifact.FileName),
                 };
                 break;
             }
             case MediaType.Video:
             {
+                int width = settings.Dimension(request.Width, settings.AnimationWidth);
+                int height = settings.Dimension(request.Height, settings.AnimationHeight);
                 var renderer = new SceneRenderer(request.Prompt, artifact.Seed);
                 double seconds = request.Seconds > 0 ? request.Seconds : 4;
-                int frameCount = Math.Clamp((int)(seconds * 10), 4, 60);
+                int fps = Math.Clamp(settings.FramesPerSecond, 1, 60);
+                int frameCount = settings.FrameCount(seconds, fps);
                 var frames = Enumerable.Range(0, frameCount)
-                    .Select(i => renderer.RenderFrame(i / (double)frameCount, AnimWidth, AnimHeight))
+                    .Select(i => renderer.RenderFrame(i / (double)frameCount, width, height))
                     .ToList();
-                var bytes = AviWriter.Encode(frames, framesPerSecond: 10);
-                artifact.Width = AnimWidth;
-                artifact.Height = AnimHeight;
-                artifact.DurationSeconds = frameCount / 10.0;
-                artifact.FramesPerSecond = 10;
+                var bytes = AviWriter.Encode(frames, framesPerSecond: fps);
+                artifact.Width = width;
+                artifact.Height = height;
+                artifact.DurationSeconds = frameCount / (double)fps;
+                artifact.FramesPerSecond = fps;
                 artifact.FrameCount = frameCount;
                 artifact.Data = bytes;
                 artifact.SizeBytes = bytes.Length;
@@ -126,10 +145,8 @@ public sealed class RenderingMediaBackend : IMediaBackend
                 artifact.FileName = MaybeSave("video", artifact.Extension, bytes);
                 artifact.Notes = new[]
                 {
-                    $"AVI video (uncompressed 24-bit): {frameCount} frames @ 10 fps of a {renderer.Mood} '{renderer.Motion}' scene.",
-                    _saveFiles && artifact.FileName.Length > 0
-                        ? $"Saved to {artifact.FileName}."
-                        : "File saving is disabled.",
+                    $"AVI video (uncompressed 24-bit): {frameCount} frames @ {fps} fps of a {renderer.Mood} '{renderer.Motion}' scene ({width}x{height}).",
+                    SaveNote(artifact.FileName),
                 };
                 break;
             }
@@ -154,7 +171,7 @@ public sealed class RenderingMediaBackend : IMediaBackend
             case MediaType.Audio:
             default:
             {
-                var wantsMusic = Regexes.MusicWords.IsMatch(request.Prompt.ToLowerInvariant()) ||
+                var wantsMusic = Regexes.MusicWords.IsMatch(request.Prompt) ||
                                  request.Style.Equals("music", StringComparison.OrdinalIgnoreCase);
                 var clip = wantsMusic
                     ? _music.Compose(request.Prompt)
@@ -199,6 +216,9 @@ public sealed class RenderingMediaBackend : IMediaBackend
     private string? MaybeSave(string kind, string extension, byte[] bytes) =>
         _saveFiles ? Store.Save(kind, extension, bytes) : null;
 
+    private string SaveNote(string? path) =>
+        _saveFiles && !string.IsNullOrEmpty(path) ? $"Saved to {path}." : "File saving is disabled.";
+
     private static AudioClip Soundscape(string prompt, int seed)
     {
         int rate = 22050;
@@ -231,5 +251,5 @@ internal static class Regexes
     /// <summary>Words that steer a sound request toward music composition.</summary>
     public static readonly System.Text.RegularExpressions.Regex MusicWords = new(
         @"\b(music|song|melody|tune|lullaby|anthem|compose)\b",
-        System.Text.RegularExpressions.RegexOptions.Compiled);
+        System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 }

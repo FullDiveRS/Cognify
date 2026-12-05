@@ -83,6 +83,148 @@ public static class TokenizerExporter
     }
 
     /// <summary>
+    /// Loads a vocabulary from an existing tokenizer file so an export can USE
+    /// it instead of rebuilding from the corpus. Accepts a Hugging Face
+    /// <c>tokenizer.json</c> (model.vocab) or a plain <c>vocab.json</c>
+    /// token→id map. Returns the tokens in id order, or null when the file
+    /// holds neither.
+    /// </summary>
+    public static List<string>? LoadVocab(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return null;
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return null;
+
+            JsonElement map = default;
+            if (root.TryGetProperty("model", out var model) &&
+                model.ValueKind == JsonValueKind.Object &&
+                model.TryGetProperty("vocab", out var inner) &&
+                inner.ValueKind == JsonValueKind.Object && IsTokenMap(inner))
+                map = inner;
+            else if (IsTokenMap(root))
+                map = root;
+            if (map.ValueKind == default) return null;
+
+            var entries = new SortedDictionary<int, string>();
+            foreach (var prop in map.EnumerateObject())
+                entries[prop.Value.GetInt32()] = prop.Name;
+            if (entries.Count == 0 || entries.Keys.First() != 0) return null;
+            var vocab = new List<string>(entries.Count);
+            int expected = 0;
+            foreach (var (id, token) in entries)
+            {
+                if (id != expected) return null; // ids must be contiguous 0..n
+                vocab.Add(token);
+                expected++;
+            }
+            return vocab;
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or FormatException
+                                   or InvalidOperationException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private static bool IsTokenMap(JsonElement obj)
+    {
+        bool any = false;
+        foreach (var prop in obj.EnumerateObject())
+        {
+            any = true;
+            if (prop.Value.ValueKind != JsonValueKind.Number || prop.Value.TryGetInt32(out _) is false)
+                return false;
+        }
+        return any;
+    }
+
+    /// <summary>
+    /// Writes a byte-level tokenizer set: <c>tokenizer.json</c> (HF BPE with
+    /// the ByteLevel pre-tokenizer, loadable with Hugging Face
+    /// <c>tokenizers</c>), <c>vocab.json</c>, <c>special_tokens_map.json</c>
+    /// and the native <c>cognify_tokenizer.json</c> the model itself loads its
+    /// merges back from. Returns the number of pieces (specials + bytes + merges).
+    /// </summary>
+    public static int WriteByteLevel(string directory, Cognify.Learning.ByteLevelTokenizer tokenizer, string mindName)
+    {
+        Directory.CreateDirectory(directory);
+        var jsonOptions = new JsonSerializerOptions
+        {
+            WriteIndented = true,
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        };
+
+        // Native tokenizer file — the authoritative one (byte merges, byte ids).
+        string nativePath = Path.Combine(directory, "cognify_tokenizer.json");
+        tokenizer.Save(nativePath);
+
+        // HF-compatible view: token strings in the byte↔unicode map, ids in
+        // piece order (0..3 specials, 4..259 bytes, 260+ merges).
+        int pieces = tokenizer.PieceCount;
+        var vocab = new Dictionary<string, int>();
+        for (int i = 0; i < pieces; i++) vocab[tokenizer.PieceText(i)] = i;
+
+        var added = new List<object>();
+        for (int i = 0; i < Cognify.Learning.ByteLevelTokenizer.SpecialTokens.Length; i++)
+            added.Add(new Dictionary<string, object?>
+            {
+                ["id"] = i,
+                ["content"] = Cognify.Learning.ByteLevelTokenizer.SpecialTokens[i],
+                ["single_word"] = false,
+                ["lstrip"] = false,
+                ["rstrip"] = false,
+                ["normalized"] = false,
+                ["special"] = true
+            });
+
+        var merges = tokenizer.Merges
+            .Select(pair => new List<string> { tokenizer.PieceText(pair.Left), tokenizer.PieceText(pair.Right) })
+            .ToList<object>();
+
+        var model = new Dictionary<string, object?>
+        {
+            ["type"] = "BPE",
+            ["dropout"] = null,
+            ["unk_token"] = "<unk>",
+            ["continuing_subword_prefix"] = null,
+            ["end_of_word_suffix"] = null,
+            ["fuse_unk"] = false,
+            ["byte_fallback"] = false,
+            ["vocab"] = vocab,
+            ["merges"] = merges,
+        };
+        var tokenizerJson = new Dictionary<string, object?>
+        {
+            ["version"] = "1.0",
+            ["truncation"] = null,
+            ["padding"] = null,
+            ["added_tokens"] = added,
+            ["normalizer"] = null,
+            ["pre_tokenizer"] = new Dictionary<string, object?>
+                { ["type"] = "ByteLevel", ["add_prefix_space"] = false, ["trim_offsets"] = true, ["use_regex"] = false },
+            ["post_processor"] = null,
+            ["decoder"] = new Dictionary<string, object?> { ["type"] = "ByteLevel" },
+            ["model"] = model,
+        };
+        File.WriteAllText(Path.Combine(directory, "tokenizer.json"),
+            JsonSerializer.Serialize(tokenizerJson, jsonOptions), new UTF8Encoding(false));
+
+        File.WriteAllText(Path.Combine(directory, "vocab.json"),
+            JsonSerializer.Serialize(vocab, jsonOptions), new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(directory, "special_tokens_map.json"),
+            JsonSerializer.Serialize(new Dictionary<string, string>
+            {
+                ["pad_token"] = "<pad>", ["unk_token"] = "<unk>",
+                ["bos_token"] = "<bos>", ["eos_token"] = "<eos>",
+            }, jsonOptions), new UTF8Encoding(false));
+
+        return pieces;
+    }
+
+    /// <summary>
     /// Writes <c>tokenizer.json</c> (HF tokenizers schema, WordPiece),
     /// <c>vocab.json</c> and <c>special_tokens_map.json</c>.
     /// Returns the number of vocabulary entries.

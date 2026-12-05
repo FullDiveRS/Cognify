@@ -1,4 +1,15 @@
+## this project was made by GLM 5.3 FLASH, you may use it, study it or fork it as long as it retains the MIT license
+
 # Cognify
+
+> **Fork note (improvements branch `improvements/1.2-fixes-and-features`):**
+> this fork repairs the broken 1.2 web-stack merge (the library did not compile —
+> duplicate `WebPage`/`WebExplorer` definitions and a missing `WebExplorationOptions`),
+> unifies the two web stacks into one fetcher-based stack, adds
+> `WebExplorer.ExploreSite` (same-host, focus-steered site reading), a new mind-level
+> `mind.ExploreWeb(url)`, search-into-page learning ("I also read into ..."), an honest
+> bot-UA fallback for sites that 403 spoofed browsers, and `Tools.WebPageFetcher` /
+> `Tools.Exploration(...)` configuration. See `IMPROVEMENTS.md` for the full list.
 
 > **Full documentation:** [`docs/DOCUMENTATION.md`](docs/DOCUMENTATION.md) — the complete reference (builder API, capabilities, the training loop, GGUF export, serving, troubleshooting).
 

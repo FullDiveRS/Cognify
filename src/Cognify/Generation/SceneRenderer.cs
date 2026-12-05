@@ -1,6 +1,7 @@
 using Cognify.Imaging;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace Cognify.Generation;
 
@@ -18,6 +19,13 @@ public sealed class SceneRenderer
     /// <summary>The parsed motion type.</summary>
     public string Motion { get; }
 
+    private const RegexOptions MotionFlags = RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+    private static readonly Regex BounceWords = new("bounc|ball|jump", MotionFlags);
+    private static readonly Regex WaveWords = new("wave|ocean|sea|water", MotionFlags);
+    private static readonly Regex SpiralWords = new("spiral|galaxy|vortex", MotionFlags);
+    private static readonly Regex PulseWords = new("pulse|heartbeat|breath|ring", MotionFlags);
+    private static readonly Regex StarWords = new("star|night|space|sky", MotionFlags);
+
     private readonly (double X, double Y, double Radius, int Color)[] _orbs;
     private readonly Random _random;
     private readonly (byte R, byte G, byte B)[] _palette;
@@ -29,11 +37,11 @@ public sealed class SceneRenderer
         var lower = prompt.ToLowerInvariant();
         Mood = MusicSynthesizer.ParseMood(lower);
         Motion =
-            System.Text.RegularExpressions.Regex.IsMatch(lower, "bounc|ball|jump") ? "bounce" :
-            System.Text.RegularExpressions.Regex.IsMatch(lower, "wave|ocean|sea|water") ? "wave" :
-            System.Text.RegularExpressions.Regex.IsMatch(lower, "spiral|galaxy|vortex") ? "spiral" :
-            System.Text.RegularExpressions.Regex.IsMatch(lower, "pulse|heartbeat|breath|ring") ? "pulse" :
-            System.Text.RegularExpressions.Regex.IsMatch(lower, "star|night|space|sky") ? "stars" :
+            BounceWords.IsMatch(lower) ? "bounce" :
+            WaveWords.IsMatch(lower) ? "wave" :
+            SpiralWords.IsMatch(lower) ? "spiral" :
+            PulseWords.IsMatch(lower) ? "pulse" :
+            StarWords.IsMatch(lower) ? "stars" :
             "drift";
         _random = new Random(StableSeed(prompt));
         (_palette, _background) = MoodPalette(Mood);
@@ -131,7 +139,10 @@ public sealed class SceneRenderer
             case "pulse":
             {
                 double d = Math.Sqrt((vx - 0.5) * (vx - 0.5) + (vy - 0.5) * (vy - 0.5));
-                double ring = (d - t % 1.0 * 0.5) % 0.25;
+                // Expanding rings: wrap the distance into 0.25-wide bands. The
+                // plain modulo goes negative for d < phase, which made half the
+                // rings flicker instead of travelling outward.
+                double ring = ((d - (t % 1.0) * 0.5) % 0.25 + 0.25) % 0.25;
                 if (ring < 0.03) (r, g, b) = _palette[0];
                 else if (d < 0.08) (r, g, b) = _palette[2 % _palette.Length];
                 break;

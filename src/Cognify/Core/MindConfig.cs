@@ -1,3 +1,5 @@
+using Cognify.Code;
+
 namespace Cognify.Core;
 
 /// <summary>
@@ -950,11 +952,35 @@ public sealed class ToolOptions
     /// </summary>
     public int ExploreMaxPages { get; set; } = 3;
 
+    /// <summary>
+    /// Optional custom page fetcher for web exploration. Assign an
+    /// <c>Cognify.Tools.IWebPageFetcher</c> to serve pages from a cache, an
+    /// offline mirror or test fixtures instead of the live HTTP fetcher.
+    /// </summary>
+    public object? WebPageFetcher { get; set; }
+
+    /// <summary>
+    /// Tuning for how she reads the web: pages per exploration, whether
+    /// links are followed at all, and whether a successful search also reads
+    /// into the best result's page. Configure with <see cref="Exploration"/>.
+    /// </summary>
+    public Cognify.Tools.WebExplorationOptions WebExploration { get; set; } = new();
+
     /// <summary>Fluent setter: <see cref="AutoFetchWeb"/>.</summary>
     public ToolOptions AutoFetch(bool value) { AutoFetchWeb = value; return this; }
 
     /// <summary>Fluent setter: <see cref="ExploreMaxPages"/> (clamped 1..6).</summary>
     public ToolOptions ExplorePages(int pages) { ExploreMaxPages = Math.Clamp(pages, 1, 6); return this; }
+
+    /// <summary>
+    /// Fluent configuration of <see cref="WebExploration"/> — e.g.
+    /// <c>t.Exploration(e =&gt; e.Pages(4).Explore(false))</c>.
+    /// </summary>
+    public ToolOptions Exploration(Action<Cognify.Tools.WebExplorationOptions>? configure)
+    {
+        configure?.Invoke(WebExploration);
+        return this;
+    }
 
     /// <summary>Phrases that signal a tool request (matched case-insensitively).</summary>
     public List<string> InvokeTriggers { get; set; } = new()
@@ -974,17 +1000,26 @@ public sealed class ToolOptions
 /// <summary>Options for the code module.</summary>
 public sealed class CodeOptions
 {
-    /// <summary>Default language for generated code ("csharp", "python", "javascript", "sql").</summary>
+    /// <summary>
+    /// Default language for generated code ("csharp", "python", "javascript",
+    /// "typescript", "sql"). A request that names a language overrides it.
+    /// </summary>
     public string PreferredLanguage { get; set; } = "csharp";
 
-    /// <summary>Namespace used by generated C# code.</summary>
+    /// <summary>Namespace used by generated C# code (null or empty for the global namespace).</summary>
     public string Namespace { get; set; } = "Generated";
 
     /// <summary>Analyze code found in the stimulus (fenced blocks or code-looking text).</summary>
     public bool AnalyzeInput { get; set; } = true;
 
+    /// <summary>SQL flavor for generated queries when the request does not name one.</summary>
+    public SqlDialect SqlDialect { get; set; } = SqlDialect.Postgres;
+
     /// <summary>Fluent setter: <see cref="PreferredLanguage"/>.</summary>
     public CodeOptions Language(string value) { PreferredLanguage = value; return this; }
+
+    /// <summary>Fluent setter: <see cref="SqlDialect"/>.</summary>
+    public CodeOptions WithSqlDialect(SqlDialect value) { SqlDialect = value; return this; }
 }
 
 /// <summary>Options for the media generation module.</summary>
@@ -1017,11 +1052,38 @@ public sealed class GenerationOptions
     /// </summary>
     public IModuleBackend? Backend { get; set; }
 
+    /// <summary>Width of generated still images in pixels (0 = the backend default, 320).</summary>
+    public int ImageWidth { get; set; }
+
+    /// <summary>Height of generated still images in pixels (0 = the backend default, 240).</summary>
+    public int ImageHeight { get; set; }
+
+    /// <summary>Width of animation and video frames in pixels (0 = the backend default, 160).</summary>
+    public int AnimationWidth { get; set; }
+
+    /// <summary>Height of animation and video frames in pixels (0 = the backend default, 120).</summary>
+    public int AnimationHeight { get; set; }
+
+    /// <summary>
+    /// Largest number of frames one generated video or animation may have
+    /// (uncompressed video grows fast: 1440 frames of 160x120 are ~83 MB).
+    /// </summary>
+    public int MaxVideoFrames { get; set; } = 1440;
+
     /// <summary>Fluent setter: <see cref="DefaultVideoSeconds"/>.</summary>
     public GenerationOptions VideoSeconds(double value) { DefaultVideoSeconds = value; return this; }
 
     /// <summary>Fluent setter: <see cref="MediaDirectory"/>.</summary>
     public GenerationOptions MediaDir(string value) { MediaDirectory = value; return this; }
+
+    /// <summary>Fluent setter: <see cref="ImageWidth"/> and <see cref="ImageHeight"/>.</summary>
+    public GenerationOptions ImageSize(int width, int height) { ImageWidth = width; ImageHeight = height; return this; }
+
+    /// <summary>Fluent setter: <see cref="AnimationWidth"/> and <see cref="AnimationHeight"/>.</summary>
+    public GenerationOptions AnimationSize(int width, int height) { AnimationWidth = width; AnimationHeight = height; return this; }
+
+    /// <summary>Fluent setter: <see cref="FramesPerSecond"/> (1..60).</summary>
+    public GenerationOptions Fps(int value) { FramesPerSecond = Math.Clamp(value, 1, 60); return this; }
 }
 
 /// <summary>
