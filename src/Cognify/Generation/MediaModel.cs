@@ -24,7 +24,10 @@ public enum MediaType
 /// <param name="Type">The media type.</param>
 /// <param name="Seconds">Desired duration for video/speech/audio (ignored for images).</param>
 /// <param name="Style">Optional style hint (e.g. "watercolor", "deep-voice").</param>
-public sealed record GenerationRequest(string Prompt, MediaType Type, double Seconds = 0, string Style = "");
+/// <param name="Width">Requested width in pixels (0 = backend default).</param>
+/// <param name="Height">Requested height in pixels (0 = backend default).</param>
+public sealed record GenerationRequest(string Prompt, MediaType Type, double Seconds = 0, string Style = "",
+    int Width = 0, int Height = 0);
 
 /// <summary>
 /// The result of a generation: full specifications plus — for audio types —

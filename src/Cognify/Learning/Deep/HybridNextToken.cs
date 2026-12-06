@@ -37,7 +37,10 @@ public static class HybridNextToken
         if (count < 1) count = 1;
         var fromNgram = ngram.PredictNext(context, Math.Max(count * 5, 25));
 
-        if (neural is null || !neural.IsTrained)
+        // A byte-level transformer predicts byte pieces, which cannot blend
+        // with the n-gram's word candidates — keep the blend word-only.
+        if (neural is null || !neural.IsTrained ||
+            neural.Config.Tokenizer == ModelTokenizer.ByteLevel)
             return fromNgram.Take(count).ToList();
 
         var fromNeural = neural.PredictNext(context, Math.Max(count * 5, 25));

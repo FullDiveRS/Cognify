@@ -575,12 +575,19 @@ public sealed class WebSearchTool : ITool
 {
     private readonly IWebSearchBackend _backend;
     private readonly int _maxResults;
+    private readonly IWebPageFetcher? _pageFetcher;
+    private readonly WebExplorationOptions _exploration;
 
-    /// <summary>Creates the tool over a backend (default: the multi-engine HTTP chain).</summary>
-    public WebSearchTool(IWebSearchBackend? backend = null, int maxResults = 4)
+    /// <summary>Creates the tool over a backend (default: the multi-engine HTTP chain).
+    /// An optional page fetcher + exploration options turn on the "I also read
+    /// into the best result" step — search snippets plus the page itself.</summary>
+    public WebSearchTool(IWebSearchBackend? backend = null, int maxResults = 4,
+        IWebPageFetcher? pageFetcher = null, WebExplorationOptions? exploration = null)
     {
         _backend = backend ?? new HttpWebSearchBackend();
         _maxResults = Math.Clamp(maxResults, 1, 8);
+        _pageFetcher = pageFetcher;
+        _exploration = exploration ?? new WebExplorationOptions();
     }
 
     /// <inheritdoc />
@@ -623,6 +630,16 @@ public sealed class WebSearchTool : ITool
             if (!string.IsNullOrWhiteSpace(focus))
                 results = RankByFocus(results, focus);
 
+            // READ INTO THE BEST RESULT: the snippet is only the teaser —
+            // when the exploration switch is on, the top-ranked pages are
+            // fetched and read until one of them actually matches the query
+            // (a brand-dominated first hit never starves the real article of
+            // attention). An unreadable page simply gives the next result its
+            // chance; nothing here can fail the search itself.
+            Cognify.Tools.WebExploration? readInto = null;
+            if (_exploration.SearchPageReading && results.Count > 0)
+                readInto = ReadIntoBestResult(query, results);
+
             var lines = new List<string>
             {
                 $"Here is what I found on the web for \"{query}\"" +
@@ -637,13 +654,24 @@ public sealed class WebSearchTool : ITool
                 lines.Add($" {i + 1}. {results[i].Title}{snippet}" +
                           (host.Length > 0 ? $" ({host})" : ""));
             }
-            return ToolResult.Ok(string.Join("\n", lines),
-                new Dictionary<string, object>
-                {
-                    ["query"] = query,
-                    ["focus"] = focus ?? "",
-                    ["results"] = results,
-                });
+
+            var data = new Dictionary<string, object>
+            {
+                ["query"] = query,
+                ["focus"] = focus ?? "",
+                ["results"] = results,
+            };
+
+            if (readInto is not null && readInto.Pages.Count > 0)
+            {
+                var page = readInto.Pages[0];
+                var host = SafeHost(page.Url);
+                lines.Add($"I also read into \"{page.Title}\"{(host.Length > 0 ? $" ({host})" : "")}:" +
+                          $"\n {Mind.Truncate(page.Text.Replace('\n', ' '), 300)}");
+                data["exploration"] = readInto;
+            }
+
+            return ToolResult.Ok(string.Join("\n", lines), data);
         }
         catch (WebSearchException ex)
         {
@@ -658,6 +686,60 @@ public sealed class WebSearchTool : ITool
             };
             return ToolResult.Fail($"I could not search the web for \"{query}\": {ex.Message}. {advice}");
         }
+    }
+
+    /// <summary>
+    /// Fetches the ranked results' pages, in order, until one is readable AND
+    /// its text actually matches the query keywords. Bounded: at most the
+    /// exploration page budget, one fetch per result, and every failure
+    /// (offline, bot-check, nothing readable) just moves to the next result.
+    /// Returns null when nothing was read (exploration off, no fetcher, or
+    /// no page could be read).
+    /// </summary>
+    private WebExploration? ReadIntoBestResult(string query, IReadOnlyList<WebSearchResult> results)
+    {
+        var keywords = WebRelevance.Keywords(query);
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var budget = Math.Max(1, _exploration.MaxPages);
+        WebPage? firstReadable = null;
+
+        foreach (var result in results)
+        {
+            if (budget <= 0 || visited.Count >= results.Count) break;
+            if (!visited.Add(result.Url)) continue;
+
+            WebPage page;
+            try
+            {
+                var explorer = new WebExplorer(_pageFetcher, _exploration);
+                page = explorer.FetchPage(result.Url);
+            }
+            catch (WebSearchException)
+            {
+                budget--;   // the failed attempt still cost a page of the budget
+                continue;   // unreadable: the next result gets its chance
+            }
+            budget--;
+
+            if (firstReadable is null)
+                firstReadable = page;   // keep it as a fallback even if off-topic
+
+            if (WebRelevance.Score(keywords, page.Title, "", page.Text) > 0)
+            // Title+text only — a url that merely contains the query word
+            // (a brand's /flowers landing page) is surface, not substance.
+            {
+                var text = page.Text;
+                return new WebExploration(result.Url, new[] { page }, text,
+                    WebRelevance.KeySentences(text, keywords));
+            }
+        }
+
+        // No page matched the query words — fall back to the first readable
+        // one (better than nothing, and honestly labeled by the caller).
+        if (firstReadable is null) return null;
+        var fallbackText = firstReadable.Text;
+        return new WebExploration(firstReadable.Url, new[] { firstReadable }, fallbackText,
+            WebRelevance.KeySentences(fallbackText, keywords));
     }
 
     /// <summary>

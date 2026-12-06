@@ -5,6 +5,9 @@ public sealed class ImageDecodeException : Exception
 {
     /// <summary>Creates the exception.</summary>
     public ImageDecodeException(string message) : base(message) { }
+
+    /// <summary>Creates the exception with the underlying cause.</summary>
+    public ImageDecodeException(string message, Exception inner) : base(message, inner) { }
 }
 
 /// <summary>Supported still-image encoders.</summary>
@@ -12,6 +15,8 @@ public enum ImageFormat
 {
     /// <summary>Portable Network Graphics (lossless, the default).</summary>
     Png,
+    /// <summary>JPEG, baseline with 4:2:0 chroma subsampling (quality 85 by default).</summary>
+    Jpeg,
     /// <summary>Windows Bitmap, 24-bit.</summary>
     Bmp,
     /// <summary>Portable Anymap, binary PPM (P6).</summary>

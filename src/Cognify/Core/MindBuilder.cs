@@ -507,9 +507,16 @@ public sealed class MindBuilder
         {
             if (tools.Registry.Get("web-search") is null)
                 tools.Registry.Register(new Cognify.Tools.WebSearchTool(
-                    _config.Tools.WebSearchBackend as Cognify.Tools.IWebSearchBackend));
+                    _config.Tools.WebSearchBackend as Cognify.Tools.IWebSearchBackend,
+                    pageFetcher: _config.Tools.WebPageFetcher as Cognify.Tools.IWebPageFetcher,
+                    exploration: _config.Tools.WebExploration));
             if (tools.Registry.Get("web-fetch") is null)
-                tools.Registry.Register(new Cognify.Tools.WebFetchTool());
+                tools.Registry.Register(new Cognify.Tools.WebFetchTool(
+                    fetcher: _config.Tools.WebPageFetcher as Cognify.Tools.IWebPageFetcher));
+            if (tools.Registry.Get("web-explore") is null)
+                tools.Registry.Register(new Cognify.Tools.WebExploreTool(
+                    _config.Tools.WebPageFetcher as Cognify.Tools.IWebPageFetcher,
+                    _config.Tools.WebExploration));
         }
 
         if (_config.Persistence.SqlitePath is { } path)

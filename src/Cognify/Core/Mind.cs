@@ -820,6 +820,23 @@ public sealed class Mind : IDisposable
     }
 
     /// <summary>
+    /// Generates an artifact from a full request (size hints included) and
+    /// records it in the gallery. Convenience overload of
+    /// <see cref="GenerateMedia(string, Cognify.Generation.MediaType, double, string)"/>.
+    /// </summary>
+    public Cognify.Generation.MediaArtifact? GenerateMedia(Cognify.Generation.GenerationRequest request)
+    {
+        var generation = MediaGeneration;
+        if (generation is null)
+        {
+            if (!Config.LenientMode)
+                throw new MindConfigurationException("Media generation is not enabled; enable it with WithMediaGeneration().");
+            return null; // lenient: nothing was generated
+        }
+        return generation.Generate(request);
+    }
+
+    /// <summary>
     /// Explicit web search: runs the manual-only <c>web-search</c> tool and,
     /// when it succeeds, LEARNS from the results — snippets become long-term
     /// memories (recallable later), clean "X is Y" sentences in them become
@@ -858,7 +875,9 @@ public sealed class Mind : IDisposable
         // the tool exists before invoking it.
         if (tools.Registry.Get("web-search") is null)
             tools.Registry.Register(new Cognify.Tools.WebSearchTool(
-                Config.Tools.WebSearchBackend as Cognify.Tools.IWebSearchBackend));
+                Config.Tools.WebSearchBackend as Cognify.Tools.IWebSearchBackend,
+                pageFetcher: Config.Tools.WebPageFetcher as Cognify.Tools.IWebPageFetcher,
+                exploration: Config.Tools.WebExploration));
 
         var args = new Dictionary<string, string> { ["query"] = query.Trim() };
         if (!string.IsNullOrWhiteSpace(focus)) args["focus"] = focus.Trim();
@@ -893,27 +912,11 @@ public sealed class Mind : IDisposable
             return Cognify.Tools.ToolResult.Fail(
                 "Web exploration is not enabled (lenient mode: nothing was read).");
 
-        var explorer = new Cognify.Tools.WebExplorer(maxPages: Config.Tools.ExploreMaxPages);
-        IReadOnlyList<Cognify.Tools.WebPage> pages;
-        try
-        {
-            pages = explorer.Explore(url.Trim(), focus);
-        }
-        catch (Cognify.Tools.WebSearchException ex)
-        {
-            var advice = ex.Reason switch
-            {
-                Cognify.Tools.WebSearchFailure.Offline =>
-                    "Reading a page needs an internet connection — check the network and try again.",
-                _ => "That address did not look like a readable web page. Try another url.",
-            };
-            return Cognify.Tools.ToolResult.Fail($"I could not explore {url}: {ex.Message}. {advice}");
-        }
-        catch (Exception ex)
-        {
-            return Cognify.Tools.ToolResult.Fail($"I could not explore {url}: {ex.Message}.");
-        }
+        var exploration = ExploreWebCore(url, focus, out var error);
+        if (exploration is null)
+            return Cognify.Tools.ToolResult.Fail(error ?? $"I could not explore {url}.");
 
+        var pages = exploration.Pages;
         if (pages.Count == 0)
             return Cognify.Tools.ToolResult.Fail(
                 $"I could not read anything at {url} — the site refused or the page had no readable text. Try another url.");
@@ -937,6 +940,104 @@ public sealed class Mind : IDisposable
                 ["pages"] = pages,
                 ["titles"] = pages.Select(p => p.Title).ToList(),
             });
+    }
+
+    /// <summary>
+    /// The mind-level web reader: opens ONE page — the readable text of the
+    /// page itself, not just what a search snippet said — and LEARNS from it.
+    /// Everything read becomes recallable memory (source "web"), clean
+    /// factual sentences become knowledge facts, and the text feeds the
+    /// next-token language model. No search happens; use
+    /// <see cref="SearchWeb"/> to find pages and <see cref="ExploreUrl"/> to
+    /// walk a whole site. Manual by nature — only a caller runs it; the
+    /// cognitive cycle never explores on its own.
+    /// Throws <see cref="MindConfigurationException"/> when tools are
+    /// disabled and the mind is not lenient; in lenient mode a failed result
+    /// is returned instead.
+    /// </summary>
+    public Cognify.Tools.ToolResult ExploreWeb(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+            return Cognify.Tools.ToolResult.Fail("No web url given. Usage: /explore <url>.");
+        if (Tools is null && !Config.LenientMode)
+            throw new MindConfigurationException("Tool use is not enabled; enable it with WithTools() or WithWebSearch().");
+        if (Tools is null)
+            return Cognify.Tools.ToolResult.Fail(
+                "Web exploration is not enabled (lenient mode: nothing was read).");
+
+        var address = url.Trim();
+        if (!address.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+            !address.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            address = "https://" + address;
+
+        var exploration = ExploreWebCore(address, null, out var error, singlePage: true);
+        if (exploration is null || exploration.Pages.Count == 0)
+            return Cognify.Tools.ToolResult.Fail(error ??
+                $"I could not read anything at {url} — the site refused or the page had no readable text. Try another url.");
+
+        var page = exploration.Pages[0];
+        LearnFromPages(exploration.Pages, null);
+
+        var host = HostOf(page.Url);
+        var preview = Mind.Truncate(page.Text.Replace('\n', ' '), 300);
+        var lines = new List<string>
+        {
+            $"Here is what I read on {host}{(page.Title.Length > 0 ? $" — \"{page.Title}\"" : "")}:",
+            $" {preview}",
+            "It is all in my memory now — ask me about it anytime.",
+        };
+        return Cognify.Tools.ToolResult.Ok(string.Join("\n", lines),
+            new Dictionary<string, object>
+            {
+                ["url"] = page.Url,
+                ["pages"] = exploration.Pages,
+                ["text"] = page.Text,
+            });
+    }
+
+    /// <summary>
+    /// Shared exploration core for <see cref="ExploreUrl"/> and
+    /// <see cref="ExploreWeb"/>: runs the configured page fetcher through the
+    /// web explorer and classifies failures the honest way. Returns null and
+    /// sets <paramref name="error"/> when nothing could be read.
+    /// </summary>
+    private Cognify.Tools.WebExploration? ExploreWebCore(string url, string? focus,
+        out string? error, bool singlePage = false)
+    {
+        error = null;
+        var options = new Cognify.Tools.WebExplorationOptions()
+            .Pages(Config.Tools.ExploreMaxPages);
+        if (singlePage)
+        {
+            options.Pages(1);
+            options.Follow(false);
+        }
+        var explorer = new Cognify.Tools.WebExplorer(
+            Config.Tools.WebPageFetcher as Cognify.Tools.IWebPageFetcher, options);
+        Cognify.Tools.WebExploration exploration;
+        try
+        {
+            exploration = singlePage
+                ? explorer.Explore("", url)
+                : explorer.ExploreSite(url, focus);
+        }
+        catch (Cognify.Tools.WebSearchException ex)
+        {
+            var advice = ex.Reason switch
+            {
+                Cognify.Tools.WebSearchFailure.Offline =>
+                    "Reading a page needs an internet connection — check the network and try again.",
+                _ => "That address did not look like a readable web page. Try another url.",
+            };
+            error = $"I could not explore {url}: {ex.Message}. {advice}";
+            return null;
+        }
+        catch (Exception ex)
+        {
+            error = $"I could not explore {url}: {ex.Message}.";
+            return null;
+        }
+        return exploration;
     }
 
     private static string HostOf(string url)
@@ -1032,6 +1133,14 @@ public sealed class Mind : IDisposable
             ? list
             : null;
 
+        // The page the search READ INTO (exploration) is the best material:
+        // it is the actual article, not the teaser snippet.
+        var exploration = result.Data.TryGetValue("exploration", out var expRaw) &&
+                          expRaw is Cognify.Tools.WebExploration exp &&
+                          exp.Pages.Count > 0
+            ? exp
+            : null;
+
         // The focus suggestion steers what she takes from the results: hits
         // matching the focus words are learned and reported first.
         if (results is not null && !string.IsNullOrWhiteSpace(focus))
@@ -1049,6 +1158,20 @@ public sealed class Mind : IDisposable
         {
             Memory?.Remember($"Web search on '{Truncate(query, 60)}': {Truncate(result.Output, 140)}",
                 MemoryKind.LongTerm, importance: 0.55, source: "web");
+        }
+
+        // 1b. The page itself is remembered more fully than any snippet —
+        //     "Web page:" entries are what she actually read.
+        if (exploration is not null)
+        {
+            int stored = 0;
+            foreach (var chunk in Chunk(exploration.Pages[0].Text, 400).Take(2))
+            {
+                Memory?.Remember(
+                    $"Web page: {exploration.Pages[0].Title}. {chunk} (source: {exploration.Pages[0].Url})",
+                    MemoryKind.LongTerm, importance: 0.7, source: "web");
+                if (++stored >= 2) break;
+            }
         }
 
         // 2. Knowledge: clean factual sentences in the snippets become facts.
@@ -1069,10 +1192,29 @@ public sealed class Mind : IDisposable
             }
         }
 
+        // 2b. Facts from the page she read into — the article beats the
+        //     snippet as fact material, so they get a bigger budget.
+        if (exploration is not null && Reasoning is { } webReasoning)
+        {
+            int added = 0;
+            foreach (var fact in FactParser.Parse(exploration.Pages[0].Text))
+            {
+                var sourced = new Fact(fact.Subject, fact.Predicate, fact.Object,
+                    Math.Min(fact.Confidence, 0.6), "web");
+                if (webReasoning.Knowledge.Add(sourced))
+                    added++;
+                if (added >= 5) break;
+            }
+        }
+
         // 3. Language + vocabulary: the text feeds next-token prediction, and
         //    the query's (and focus suggestion's) words count as known now —
         //    she looked them up instead of asking what they mean.
-        ObserveLanguage(result.Output);
+        ObserveLanguage(exploration is not null
+            ? exploration.Pages[0].Text.Length > 2000
+                ? exploration.Pages[0].Text[..2000]
+                : exploration.Pages[0].Text
+            : result.Output);
         if (Lexicon is { } lex)
         {
             foreach (var word in Emotions.MoodEngine.Tokenize(query))
@@ -1084,7 +1226,9 @@ public sealed class Mind : IDisposable
                         lex.MarkSpoken(word);
         }
 
-        Stream?.Add("web", $"searched the web for: {Truncate(query, 60)} and learned from the results");
+        Stream?.Add("web", exploration is not null
+            ? $"searched the web for: {Truncate(query, 60)}, read into \"{Truncate(exploration.Pages[0].Title, 60)}\" and learned from what it read"
+            : $"searched the web for: {Truncate(query, 60)} and learned from the results");
     }
 
     // ------------------------------------------------------------------
@@ -1123,6 +1267,50 @@ public sealed class Mind : IDisposable
         return ocr.IsEmpty
             ? $"I see a {image.Width}x{image.Height} image, but there is no text in it that I can read."
             : $"I see a {image.Width}x{image.Height} image and I read: \"{ocr.Text.Replace("\n", " / ")}\" ({ocr.Describe()}).";
+    }
+
+    /// <summary>
+    /// Watches a video or animated GIF file (the uncompressed AVI the mind
+    /// renders, or any GIF) and reports what it contains: size, frame rate,
+    /// length, brightness, dominant colors and how much moves. The summary
+    /// is remembered as something she has seen.
+    /// </summary>
+    public string LookAtVideo(string path)
+    {
+        if (!File.Exists(path))
+            throw new FileNotFoundException($"Video file not found: {path}", path);
+        var bytes = File.ReadAllBytes(path);
+        IReadOnlyList<Cognify.Imaging.PixelBuffer> frames;
+        double fps;
+        if (Cognify.Generation.AviReader.LooksLikeAvi(bytes))
+        {
+            var video = Cognify.Generation.AviReader.Decode(bytes);
+            frames = video.Frames;
+            fps = video.FramesPerSecond;
+        }
+        else if (Cognify.Imaging.GifCodec.LooksLikeGif(bytes))
+        {
+            var gif = Cognify.Imaging.GifCodec.DecodeFrames(bytes);
+            frames = gif.Select(g => g.Pixels).ToList();
+            // A delay of 0 means "unspecified"; browsers then use ~10 fps.
+            double meanDelay = gif.Average(g => g.DelayCentiseconds == 0 ? 10 : g.DelayCentiseconds);
+            fps = 100.0 / meanDelay;
+        }
+        else
+        {
+            throw new InvalidDataException(
+                $"'{Path.GetFileName(path)}' is not a video I can read; uncompressed AVI and GIF are supported.");
+        }
+
+        var stats = Cognify.Generation.VideoStats.Measure(frames, fps);
+        string summary = stats.Describe();
+        string report = $"I watched {Path.GetFileName(path)}: {summary}.";
+        Stream?.Add("vision", $"watched {Truncate(path, 50)}: {summary}");
+        Memory?.Remember($"[watched] {Path.GetFileName(path)} — {summary}", MemoryKind.Episodic,
+            importance: 0.4, source: "vision");
+        EmotionalState?.Feel(stats.MeanBrightness > 0.55 ? EmotionType.Joy : EmotionType.Trust,
+            stats.IsStatic ? 0.02 : 0.05);
+        return report;
     }
 
     /// <summary>

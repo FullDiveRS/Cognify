@@ -2,6 +2,15 @@
 
 # Cognify
 
+> **Fork note (improvements branch `improvements/1.2-fixes-and-features`):**
+> this fork repairs the broken 1.2 web-stack merge (the library did not compile —
+> duplicate `WebPage`/`WebExplorer` definitions and a missing `WebExplorationOptions`),
+> unifies the two web stacks into one fetcher-based stack, adds
+> `WebExplorer.ExploreSite` (same-host, focus-steered site reading), a new mind-level
+> `mind.ExploreWeb(url)`, search-into-page learning ("I also read into ..."), an honest
+> bot-UA fallback for sites that 403 spoofed browsers, and `Tools.WebPageFetcher` /
+> `Tools.Exploration(...)` configuration. See `IMPROVEMENTS.md` for the full list.
+
 > **Full documentation:** [`docs/DOCUMENTATION.md`](docs/DOCUMENTATION.md) — the complete reference (builder API, capabilities, the training loop, GGUF export, serving, troubleshooting).
 
 **A cognitive architecture library for .NET 8** — build AI models that can *reason, think, learn by themselves, feel emotions, remember, pursue goals, have a personality* — and that can also **see, hear, understand languages, embed meaning, use tools, write and analyze code, and generate media**.

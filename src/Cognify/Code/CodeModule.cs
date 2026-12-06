@@ -23,7 +23,11 @@ public sealed class CodeModule : CognitiveModuleBase
     public CodeModule(CodeOptions options, ICodeBackend? backend = null)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
-        Backend = backend ?? new TemplateCodeBackend { Namespace = options.Namespace };
+        Backend = backend ?? new TemplateCodeBackend
+        {
+            Namespace = options.Namespace,
+            SqlDialect = options.SqlDialect,
+        };
     }
 
     /// <inheritdoc />
@@ -43,7 +47,7 @@ public sealed class CodeModule : CognitiveModuleBase
 
     /// <summary>Generates code programmatically (also used by the cognitive cycle).</summary>
     public CodeResult Generate(string description, CodeRequestKind kind, string? language = null, string? name = null) =>
-        Backend.Generate(new CodeRequest(description, kind, language ?? _options.PreferredLanguage, name ?? ""));
+        Backend.Generate(new CodeRequest(description, kind, CodeLanguages.Normalize(language ?? _options.PreferredLanguage), name ?? ""));
 
     /// <summary>Analyzes a snippet with the static analyzer.</summary>
     public CodeMetrics Analyze(string source) => CodeAnalyzer.Analyze(source);
@@ -57,92 +61,187 @@ public sealed class CodeModule : CognitiveModuleBase
         var text = context.EffectiveContent;
         if (string.IsNullOrWhiteSpace(text)) return;
 
-        // ---- 1. Code input? (fenced block or clearly code-like) ---------
-        var snippet = ExtractSnippet(context.Stimulus.Content);
-        if (snippet is { } code && _options.AnalyzeInput)
+        // ---- 1. Code input? (fenced blocks, or clearly code-like text) ----
+        var snippets = new List<(string Source, string? Language)>();
+        snippets.AddRange(ExtractFencedBlocks(context.Stimulus.Content));
+        if (snippets.Count == 0 && ExtractUnfencedSnippet(text) is { } bare)
+            snippets.Add(bare);
+
+        if (snippets.Count > 0 && _options.AnalyzeInput)
         {
-            var metrics = CodeAnalyzer.Analyze(code.Source);
-            lock (_gate) _snippetsAnalyzed++;
-            context.Bag["code.metrics"] = metrics;
-            Host?.Stream?.Add("code", $"analyzed {metrics.LanguageGuess} snippet: {metrics.Summarize()}");
+            var metrics = new List<CodeMetrics>();
+            foreach (var (source, language) in snippets)
+            {
+                metrics.Add(CodeAnalyzer.Analyze(source, language: language));
+                lock (_gate) _snippetsAnalyzed++;
+            }
+
+            var primary = metrics.OrderByDescending(m => m.CodeLines).First();
+            context.Bag["code.metrics"] = primary;
+            context.Bag["code.snippets"] = snippets.Count;
+            Host?.Stream?.Add("code", $"analyzed {primary.LanguageGuess} snippet: {primary.Summarize()}");
 
             if (context.Response is null)
             {
-                string verdict = metrics.BracketsBalanced
-                    ? "The brackets look balanced."
-                    : "Heads up: the brackets are NOT balanced.";
-                context.Response = new ResponseDraft(
-                    $"I analyzed the {metrics.LanguageGuess} snippet: {metrics.Summarize()}. {verdict}",
-                    0.6 + (metrics.BracketsBalanced ? 0.1 : 0), 860, "code-analysis");
+                string report = snippets.Count == 1
+                    ? Describe(primary)
+                    : string.Join(" | ", metrics.Select(Describe));
+                double confidence = 0.6 + (metrics.All(m => m.BracketsBalanced) ? 0.1 : 0);
+                context.Response = new ResponseDraft($"I analyzed the {primary.LanguageGuess} snippet: {report}.", confidence, 860, "code-analysis");
             }
             return;
         }
 
         // ---- 2. Code request? --------------------------------------------
-        var request = ParseRequest(text);
+        var request = ParseRequest(text, _options);
         if (request is null) return;
 
-        var result = Generate(request.Value.description, request.Value.kind, request.Value.language);
+        var result = Backend.Generate(new CodeRequest(request.Value.description, request.Value.kind,
+            request.Value.language, request.Value.name));
         lock (_gate) _requestsHandled++;
         context.Bag["code.generated"] = result;
-        Host?.Stream?.Add("code", $"generated {result.Language} {result.Kind} scaffold ({result.Source.CountLines()} lines)");
+        string displayName = CodeLanguages.DisplayName(result.Language);
+        Host?.Stream?.Add("code", $"generated {displayName} {result.Kind} scaffold ({result.Source.CountLines()} lines)");
 
         if (context.Response is null)
         {
             context.Response = new ResponseDraft(
-                $"Here is a {result.Language} scaffold for \"{request.Value.description}\":\n\n{result.Source}\n\n" +
+                $"Here is a {displayName} scaffold for \"{request.Value.description}\":\n\n{result.Source}\n\n" +
                 string.Join(' ', result.Notes),
                 0.55, 861, "code-generation");
         }
     }
 
-    private static (string description, CodeRequestKind kind, string? language)? ParseRequest(string text)
+    /// <summary>Sets the response text for an analyzed snippet.</summary>
+    private static string Describe(CodeMetrics metrics)
     {
-        var lower = text.ToLowerInvariant();
-
-        bool isRequest = Regex.IsMatch(lower, @"\b(write|create|generate|make|give me|show me)\b.*\b(code|class|function|method|loop|query|sql|endpoint|script|program)\b")
-                         || Regex.IsMatch(lower, @"\b(scaffold|snippet)\b");
-        if (!isRequest) return null;
-
-        var language = (string?)null;
-        if (lower.Contains("python")) language = "python";
-        else if (lower.Contains("javascript") || lower.Contains("typescript")) language = "javascript";
-        else if (lower.Contains("sql") || lower.Contains("query")) language = "sql";
-
-        var kind = CodeRequestKind.Generic;
-        if (Regex.IsMatch(lower, @"\b(sql|query|select)\b")) kind = CodeRequestKind.Query;
-        else if (Regex.IsMatch(lower, @"\bendpoint\b|\bapi\b|\brest\b")) kind = CodeRequestKind.Endpoint;
-        else if (Regex.IsMatch(lower, @"\bloop\b|\bforeach\b|\biterate\b")) kind = CodeRequestKind.Loop;
-        else if (Regex.IsMatch(lower, @"\bfunction\b|\bmethod\b")) kind = CodeRequestKind.Function;
-        else if (Regex.IsMatch(lower, @"\bclass\b")) kind = CodeRequestKind.Class;
-
-        // Description = the request text minus the imperative prefix.
-        var description = Regex.Replace(text.Trim(),
-            @"^\s*(please\s+)?(can you\s+)?(write|create|generate|make|give me|show me)\s+(me\s+)?(a |an |the )?(c#|csharp|python|javascript|typescript|sql)?\s*",
-            string.Empty, RegexOptions.IgnoreCase).Trim();
-        if (description.Length == 0) description = text.Trim();
-
-        return (description, kind, language);
+        var parts = new List<string> { metrics.Summarize() };
+        if (metrics.Findings.Count == 0)
+            parts.Add(metrics.BracketsBalanced ? "Nothing to complain about." : "The brackets are unbalanced.");
+        else
+            parts.Add(string.Join(" ", metrics.Findings.Take(3)));
+        return string.Join(" ", parts);
     }
 
-    private static (string Source, string? Language)? ExtractSnippet(string text)
-    {
-        // Markdown fenced block: ```lang ... ```
-        var fence = Regex.Match(text, @"```(\w+)?\s*\n(.*?)```", RegexOptions.Singleline);
-        if (fence.Success)
-            return (fence.Groups[2].Value, fence.Groups[1].Success ? fence.Groups[1].Value : null);
+    // ------------------------------------------------------------------
+    // Request parsing
+    // ------------------------------------------------------------------
 
-        // Inline code-ish heuristic: several lines, code markers, no prose verbs.
-        var lines = text.Split('\n');
-        if (lines.Length >= 3)
+    private static readonly Regex RequestVerbs = new(
+        @"\b(write|create|generate|make|give me|show me|scaffold|build|implement|code)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex CodeNouns = new(
+        @"\b(code|class|function|method|loop|query|sql|endpoint|script|program|module|service|api|route|controller)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex MediaIntent = new(
+        @"\b(?:generate|create|make|draw|paint|render|animate|show|sing|play|synthesi[sz]e)\s+(?:me\s+)?(?:an?\s+|the\s+)?(?:image|picture|photo|drawing|video|animation|gif|audio|music|song|speech|sound)\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex Prefix = new(
+        @"^\s*(?:hey\s+\w+[,.!]?\s*)?(?:please\s+)?(?:can|could|would)\s+you\s+?(?:please\s+)?(?:write|create|generate|make|give|show|scaffold|build|implement)\s+(?:me\s+)?(?:a|an|the)?\s*(?:c#|csharp|python|javascript|typescript|sql|java|golang|rust)?\s*|^\s*(?:please\s+)?(?:write|create|generate|make|give me|show me|scaffold|build|implement)\s+(?:me\s+)?(?:a|an|the)?\s*(?:c#|csharp|python|javascript|typescript|sql|java|golang|rust)?\s*",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex QueryKind = new(@"\bsql\b|\bquer(?:y|ies)\b|\bselect\b.*\bfrom\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex EndpointKind = new(@"\bendpoint\b|\bapi\b|\brest\b|\bcontroller\b|\broute\b|\bweb\s*service\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex LoopKind = new(@"\bloop\b|\bforeach\b|\bfor\s+each\b|\biterate\b|\biteration\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex FunctionKind = new(@"\bfunction\b|\bmethod\b|\broutine\b|\bhelper\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex ClassKind = new(@"\bclass\b|\bobject\b|\bstruct\b|\brecord\b|\bentity\b|\bmodel\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex TrailingPlease = new(@"\s*,?\s*please\s*[.!]?\s*$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly (Regex Pattern, string Language)[] LanguageHints =
+    [
+        (new Regex(@"\bc\s*#|csharp|c\s*sharp|(?<=\s|^)\.net\b|dotnet", RegexOptions.Compiled), "csharp"),
+        (new Regex(@"\bpython\b|\bpy\b", RegexOptions.Compiled), "python"),
+        (new Regex(@"\btypescript\b", RegexOptions.Compiled), "typescript"),
+        (new Regex(@"\bjavascript\b|\bjs\b|\bnode(?:\.js)?\b|ecmascript", RegexOptions.Compiled), "javascript"),
+        (new Regex(@"\bsql\b|postgres|mysql|maria\s?db|sqlite|t\s*-?\s*sql", RegexOptions.Compiled), "sql"),
+        (new Regex(@"\bjava\b(?!script)", RegexOptions.Compiled), "java"),
+        (new Regex(@"\bgolang\b|\bgo\s+lang\b|\bgo\b(?=\s+(?:code|function|class|program|script))", RegexOptions.Compiled), "go"),
+        (new Regex(@"\brust\b", RegexOptions.Compiled), "rust"),
+    ];
+
+    /// <summary>
+    /// Parses a natural-language code request. The language comes from the
+    /// text when it names one ("a python function…"), otherwise from
+    /// <see cref="CodeOptions.PreferredLanguage"/>. Returns null for text
+    /// that is not a code request (questions, media requests, plain prose).
+    /// </summary>
+    public static (string description, CodeRequestKind kind, string language, string? name)? ParseRequest(string text, CodeOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        var trimmed = text.Trim();
+        if (trimmed.Length == 0) return null;
+
+        // A media request ("generate an image of a cat") is not a code request.
+        if (MediaIntent.IsMatch(trimmed)) return null;
+        if (!RequestVerbs.IsMatch(trimmed) || !CodeNouns.IsMatch(trimmed)) return null;
+
+        var lower = trimmed.ToLowerInvariant();
+        string language = CodeLanguages.Normalize(options.PreferredLanguage);
+        foreach (var (pattern, candidate) in LanguageHints)
         {
-            bool codeMarkers = text.Contains(';') || text.Contains('{') && text.Contains('}') ||
-                               text.Contains("def ") || text.Contains("SELECT", StringComparison.OrdinalIgnoreCase);
-            bool noQuestions = !text.Contains('?');
-            if (codeMarkers && noQuestions && CodeAnalyzer.GuessLanguage(text) != "unknown")
-                return (text, null);
+            if (pattern.IsMatch(lower)) { language = candidate; break; }
         }
-        return null;
+
+        var kind = CodeRequestKind.Generic;
+        if (QueryKind.IsMatch(lower)) kind = CodeRequestKind.Query;
+        else if (EndpointKind.IsMatch(lower)) kind = CodeRequestKind.Endpoint;
+        else if (LoopKind.IsMatch(lower)) kind = CodeRequestKind.Loop;
+        else if (FunctionKind.IsMatch(lower)) kind = CodeRequestKind.Function;
+        else if (ClassKind.IsMatch(lower)) kind = CodeRequestKind.Class;
+
+        // Description = the request text minus the imperative prefix and the trailing "please".
+        var description = Prefix.Replace(trimmed, string.Empty).Trim();
+        description = TrailingPlease.Replace(description, string.Empty).Trim();
+        if (description.Length == 0) description = trimmed;
+
+        return (description, kind, language, null);
+    }
+
+    // ------------------------------------------------------------------
+    // Snippet extraction
+    // ------------------------------------------------------------------
+
+    private static readonly Regex FencePattern = new(
+        @"(?ms)^[ \t]*(?<fence>`{3,}|~{3,})[ \t]*(?<info>[^\r\n]*)\r?\n(?<body>.*?)\r?\n[ \t]*\k<fence>[`~]*[ \t]*\r?$",
+        RegexOptions.Compiled);
+
+    /// <summary>
+    /// Markdown fenced code blocks (``` or ~~~), with the language token of
+    /// the info string when present. Handles several blocks per message.
+    /// </summary>
+    public static IReadOnlyList<(string Source, string? Language)> ExtractFencedBlocks(string text)
+    {
+        var blocks = new List<(string, string?)>();
+        if (string.IsNullOrEmpty(text)) return blocks;
+        foreach (Match match in FencePattern.Matches(text))
+        {
+            string body = match.Groups["body"].Value;
+            if (body.Trim().Length == 0) continue;
+            blocks.Add((body, FenceLanguage(match.Groups["info"].Value)));
+        }
+        return blocks;
+    }
+
+    /// <summary>Language token of a fence info string ("csharp" from "csharp title=...", null when absent).</summary>
+    public static string? FenceLanguage(string info)
+    {
+        var token = info.Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+        return CodeAnalyzer.NormalizeHint(token);
+    }
+
+    private static readonly Regex LineQuestion = new(@"\?(?:\s*$|\s*[)""])", RegexOptions.Compiled | RegexOptions.Multiline);
+
+    /// <summary>
+    /// Unfenced text that is still clearly code: at least three lines, a
+    /// known language, and no line ending in a question mark.
+    /// </summary>
+    public static (string Source, string? Language)? ExtractUnfencedSnippet(string text)
+    {
+        var lines = text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        if (lines.Count(l => l.Trim().Length > 0) < 3) return null;
+        if (LineQuestion.IsMatch(text)) return null;
+        string language = CodeAnalyzer.GuessLanguage(text);
+        if (language == "unknown") return null;
+        return (text.Trim(), language);
     }
 }
 

@@ -11,6 +11,15 @@ namespace Cognify.Generation;
 /// </summary>
 public static class AviWriter
 {
+    /// <summary>Size of the AVISTREAMHEADER body ('strh' chunk).</summary>
+    internal const int StreamHeaderSize = 56;
+
+    /// <summary>Size of the BITMAPINFOHEADER body ('strf' chunk).</summary>
+    internal const int BitmapInfoHeaderSize = 40;
+
+    /// <summary>Size of the AVIMAINHEADER body ('avih' chunk).</summary>
+    internal const int MainHeaderSize = 56;
+
     /// <summary>Encodes same-size RGB frames into an AVI byte stream.</summary>
     public static byte[] Encode(IReadOnlyList<PixelBuffer> frames, int framesPerSecond = 10)
     {
@@ -20,25 +29,27 @@ public static class AviWriter
         int height = frames[0].Height;
         if (frames.Any(f => f.Width != width || f.Height != height))
             throw new ArgumentException("all frames must share the same size", nameof(frames));
-        if (width % 4 != 0)
-            throw new ArgumentException("AVI width must be a multiple of 4 (uncompressed DIB rows)", nameof(frames));
+        int fps = Math.Clamp(framesPerSecond, 1, 60);
 
         var frameBytes = frames.Select(FrameData).ToList();
         int frameSize = frameBytes[0].Length;
         int moviSize = frameBytes.Sum(f => f.Length + 8);
-        int usecPerFrame = 1_000_000 / Math.Clamp(framesPerSecond, 1, 60);
+        int usecPerFrame = 1_000_000 / fps;
 
-        // Exact byte accounting: RIFF size = everything after the size field.
+        // Exact byte accounting: every declared size must match the bytes
+        // actually written, otherwise decoders lose sync in the header
+        // (ffprobe: "tag [0][0][0][0] has size ..." and no video stream).
+        int strlSize = 4                                  // "strl"
+                      + 8 + StreamHeaderSize              // strh
+                      + 8 + BitmapInfoHeaderSize;         // strf
         int hdrlSize = 4                                  // "hdrl"
-                     + 8 + 56                             // avih
-                     + 8 + 4                              // LIST hdr + "strl"
-                     + 8 + 48                             // strh
-                     + 8 + 40;                            // strf
+                      + 8 + MainHeaderSize                // avih
+                      + 8 + strlSize;                     // strl LIST
         int idxSize = 8 + frames.Count * 16;
         int riffSize = 4                                  // "AVI "
-                     + 8 + hdrlSize                       // hdrl LIST
-                     + 8 + moviSize + 4                   // movi LIST ("movi" + frames)
-                     + idxSize;
+                      + 8 + hdrlSize                      // hdrl LIST
+                      + 8 + moviSize + 4                  // movi LIST ("movi" + frames)
+                      + idxSize;
 
         using var avi = new MemoryStream();
         WriteAscii(avi, "RIFF");
@@ -50,9 +61,9 @@ public static class AviWriter
         WriteInt(avi, hdrlSize);
         WriteAscii(avi, "hdrl");
         WriteAscii(avi, "avih");
-        WriteInt(avi, 56);
+        WriteInt(avi, MainHeaderSize);
         WriteInt(avi, usecPerFrame);        // dwMicroSecPerFrame
-        WriteInt(avi, frameSize * framesPerSecond); // dwMaxBytesPerSec
+        WriteInt(avi, frameSize * fps);     // dwMaxBytesPerSec
         WriteInt(avi, 0);                   // dwPaddingGranularity
         WriteInt(avi, 0x10);                // dwFlags (AVIF_HASINDEX)
         WriteInt(avi, frames.Count);        // dwTotalFrames
@@ -65,35 +76,38 @@ public static class AviWriter
 
         // strl: stream header + format
         WriteAscii(avi, "LIST");
-        WriteInt(avi, 4 + 8 + 48 + 8 + 40);
+        WriteInt(avi, strlSize);
         WriteAscii(avi, "strl");
         WriteAscii(avi, "strh");
-        WriteInt(avi, 48);
+        WriteInt(avi, StreamHeaderSize);
         WriteAscii(avi, "vids");
         WriteAscii(avi, "DIB ");
-        WriteInt(avi, 0); WriteInt(avi, 0); WriteInt(avi, 0);
+        WriteInt(avi, 0);                   // dwFlags
+        WriteShort(avi, 0); WriteShort(avi, 0); // wPriority, wLanguage
+        WriteInt(avi, 0);                   // dwInitialFrames
         WriteInt(avi, 1);                   // dwScale
-        WriteInt(avi, framesPerSecond);     // dwRate
+        WriteInt(avi, fps);                 // dwRate
         WriteInt(avi, 0);                   // dwStart
         WriteInt(avi, frames.Count);        // dwLength
         WriteInt(avi, frameSize);           // dwSuggestedBufferSize
         WriteInt(avi, -1);                  // dwQuality
         WriteInt(avi, 0);                   // dwSampleSize
         WriteShort(avi, 0); WriteShort(avi, 0); // rcFrame (left, top)
-        WriteShort(avi, (short)width); WriteShort(avi, (short)height);
+        WriteShort(avi, (short)width); WriteShort(avi, (short)height); // (right, bottom)
 
         WriteAscii(avi, "strf");
-        WriteInt(avi, 40);                  // BITMAPINFOHEADER
-        WriteInt(avi, 40);
-        WriteInt(avi, width);
-        WriteInt(avi, height);
-        WriteShort(avi, 1);                 // planes
-        WriteShort(avi, 24);                // bpp
-        WriteInt(avi, 0);                   // compression = BI_RGB
-        WriteInt(avi, frameSize);
-        WriteInt(avi, 0); WriteInt(avi, 0); // ppm
-        WriteInt(avi, 0); WriteInt(avi, 0); // colors
-        WriteInt(avi, 0);
+        WriteInt(avi, BitmapInfoHeaderSize);
+        WriteInt(avi, BitmapInfoHeaderSize); // biSize
+        WriteInt(avi, width);                // biWidth
+        WriteInt(avi, height);               // biHeight (positive: bottom-up rows)
+        WriteShort(avi, 1);                  // biPlanes
+        WriteShort(avi, 24);                 // biBitCount
+        WriteInt(avi, 0);                    // biCompression = BI_RGB
+        WriteInt(avi, frameSize);            // biSizeImage
+        WriteInt(avi, 0);                    // biXPelsPerMeter
+        WriteInt(avi, 0);                    // biYPelsPerMeter
+        WriteInt(avi, 0);                    // biClrUsed
+        WriteInt(avi, 0);                    // biClrImportant
 
         // movi
         WriteAscii(avi, "LIST");
@@ -106,7 +120,7 @@ public static class AviWriter
             avi.Write(frame);
         }
 
-        // idx1
+        // idx1 — offsets are relative to the start of the "movi" fourcc.
         WriteAscii(avi, "idx1");
         WriteInt(avi, frames.Count * 16);
         int offset = 4;
@@ -119,13 +133,18 @@ public static class AviWriter
             offset += frame.Length + 8;
         }
 
+        // Odd-sized frames would need a pad byte; every DIB frame here is a
+        // multiple of 4 bytes (rows are padded), so the accounting holds.
+        if (avi.Length - 8 != riffSize)
+            throw new InvalidOperationException($"AVI size accounting failed: wrote {avi.Length - 8}, declared {riffSize}");
         return avi.ToArray();
     }
 
     /// <summary>One frame as a bottom-up BGR DIB (rows padded to 4 bytes).</summary>
     private static byte[] FrameData(PixelBuffer frame)
     {
-        int stride = frame.Width * 3; // width % 4 == 0 → stride already aligned
+        // DIB rows always occupy a multiple of 4 bytes; the pad bytes stay 0.
+        int stride = DibStride(frame.Width);
         var data = new byte[stride * frame.Height];
         for (int y = 0; y < frame.Height; y++)
         {
@@ -142,6 +161,9 @@ public static class AviWriter
         }
         return data;
     }
+
+    /// <summary>Bytes in one 24-bit DIB row of the given width (4-byte aligned).</summary>
+    internal static int DibStride(int width) => (width * 3 + 3) & ~3;
 
     private static void WriteAscii(Stream stream, string text) =>
         stream.Write(Encoding.ASCII.GetBytes(text));

@@ -28,6 +28,26 @@ public sealed class ExportOptions
     /// <summary>Maximum vocabulary size for tokenizer.json (including specials).</summary>
     public int VocabSize { get; set; } = 4096;
 
+    /// <summary>
+    /// Export mode that USES an existing tokenizer file instead of rebuilding
+    /// the vocabulary from the corpus: the bundle ships the exact tokenizer the
+    /// model was trained with. Accepts a byte-BPE tokenizer file
+    /// (<c>cognify_tokenizer.json</c>), a Hugging Face <c>tokenizer.json</c>
+    /// or a plain <c>vocab.json</c> token→id map.
+    /// </summary>
+    public string? TokenizerFile { get; set; }
+
+    /// <summary>
+    /// Train a byte-level BPE tokenizer on the corpus and export it (the fast
+    /// mode the model itself tokenizes in — see
+    /// <see cref="Cognify.Learning.ModelTokenizer.ByteLevel"/>). Ignored when
+    /// <see cref="TokenizerFile"/> points at a byte tokenizer.
+    /// </summary>
+    public bool ByteLevelTokenizer { get; set; }
+
+    /// <summary>How many merges the byte-level tokenizer trains (when enabled).</summary>
+    public int ByteMerges { get; set; } = 256;
+
     /// <summary>Primary quantization type written into the config set.</summary>
     public string QuantizationType { get; set; } = "Q4_K_M";
 
@@ -318,14 +338,51 @@ public static class MindExporter
             tensors.Count, splitAmount, written, totalBytes, weightMap);
     }
 
-    /// <summary>Exports tokenizer.json (+ vocab.json, special_tokens_map.json) from the mind's corpus.</summary>
+    /// <summary>
+    /// Exports the tokenizer set and returns the vocabulary size. Three modes:
+    /// <list type="bullet">
+    /// <item><see cref="ExportOptions.TokenizerFile"/> set — the export USES
+    /// that tokenizer file (byte-BPE file, HF tokenizer.json or vocab.json)
+    /// instead of rebuilding a vocabulary from the corpus.</item>
+    /// <item><see cref="ExportOptions.ByteLevelTokenizer"/> — train a byte-level
+    /// BPE tokenizer on the corpus (the fast byte mode) and export it.</item>
+    /// <item>default — the word-level WordPiece vocabulary from the corpus.</item>
+    /// </list>
+    /// Every mode writes tokenizer.json + vocab.json + special_tokens_map.json;
+    /// the byte modes additionally write cognify_tokenizer.json (the native
+    /// file the model itself loads merges back from).
+    /// </summary>
     public static int ExportTokenizer(Mind mind, string directory, ExportOptions? options = null)
     {
         options ??= new ExportOptions();
         var corpus = TokenizerExporter.CollectCorpus(mind);
+
+        if (!string.IsNullOrWhiteSpace(options.TokenizerFile))
+        {
+            var fromFile = ByteLevelTokenizer.Load(options.TokenizerFile);
+            if (fromFile is not null)
+                return TokenizerExporter.WriteByteLevel(directory, fromFile, mind.Name);
+            var loaded = TokenizerExporter.LoadVocab(options.TokenizerFile)
+                ?? throw new FileNotFoundException(
+                    $"'{options.TokenizerFile}' holds no usable tokenizer (expected a byte-BPE file, tokenizer.json or vocab.json)");
+            return TokenizerExporter.Write(directory, loaded, mind.Name);
+        }
+
+        if (options.ByteLevelTokenizer)
+        {
+            var trained = ByteLevelTokenizer.Train(corpus, Math.Max(0, options.ByteMerges));
+            return TokenizerExporter.WriteByteLevel(directory, trained, mind.Name);
+        }
+
         var vocab = TokenizerExporter.BuildVocab(corpus, options.VocabSize);
         return TokenizerExporter.Write(directory, vocab, mind.Name);
     }
+
+    /// <summary>True when the options export a byte-level tokenizer (file or freshly trained).</summary>
+    public static bool UsesByteLevelTokenizer(ExportOptions options) =>
+        options.ByteLevelTokenizer ||
+        (!string.IsNullOrWhiteSpace(options.TokenizerFile) &&
+         ByteLevelTokenizer.Load(options.TokenizerFile) is not null);
 
     /// <summary>
     /// One-call export: writes the full bundle into <paramref name="directory"/>
@@ -368,6 +425,8 @@ public static class MindExporter
         produced.Add("tokenizer/tokenizer.json");
         produced.Add("tokenizer/vocab.json");
         produced.Add("tokenizer/special_tokens_map.json");
+        if (UsesByteLevelTokenizer(options))
+            produced.Add("tokenizer/cognify_tokenizer.json");
 
         // 4. llama.cpp training / fine-tuning / quantization set.
         var corpus = TokenizerExporter.CollectCorpus(mind);
@@ -384,8 +443,9 @@ public static class MindExporter
             ["vocab_size"] = vocabSize,
             ["tensor_count"] = ExtractTensors(mind).Count,
             ["cycles_trained"] = mind.CycleCount,
-            ["export_options"] = new Dictionary<string, object?>
-            {
+                ["export_options"] = new Dictionary<string, object?>
+                {
+                ["tokenizer"] = UsesByteLevelTokenizer(options) ? "byte-bpe" : "wordpiece",
                 ["quantization"] = options.QuantizationType,
                 ["context_length"] = options.ContextLength,
                 ["batch_size"] = options.BatchSize,
@@ -399,6 +459,7 @@ public static class MindExporter
         produced.Add("config.json");
 
         // 6. README explaining the bundle.
+        string tokenizerKind = UsesByteLevelTokenizer(options) ? "byte-level BPE" : "WordPiece";
         string stRow = st.IsSharded
             ? $"| `{name}-00001-of-{st.WrittenShards:00000}.safetensors` (+ `{name}.safetensors.index.json`) | Hugging Face SHARDED safetensors ({st.WrittenShards} shards, whole tensors, size-balanced). Load via the index weight_map with `transformers` |"
             : $"| `{name}.safetensors` | Hugging Face safetensors with the same tensors. Load: `safetensors.numpy.load_file(\"{name}.safetensors\")` |";
@@ -414,9 +475,10 @@ This bundle was produced by Cognify.MindExporter from a live cognitive mind.
 | `{name}.gguf` | GGUF v3 archive: mind metadata + MicroNet weights + RL Q-table (F32, aligned). Inspect: `gguf-dump {name}.gguf` |
 | `{name}-llamacpp.gguf` | llama.cpp-RUNNABLE gpt2 GGUF of the trained neural language model — load in llama.cpp, Unsloth, llama-cpp-python |
 {stRow}
-| `tokenizer/tokenizer.json` | Hugging Face WordPiece tokenizer built from the mind's corpus ({vocabSize} entries) |
-| `tokenizer/vocab.json` | Plain word→id vocabulary |
-| `tokenizer/special_tokens_map.json` | Special token map ([PAD] [UNK] [BOS] [EOS] [MASK]) |
+| `tokenizer/tokenizer.json` | Hugging Face tokenizer ({tokenizerKind} model, {vocabSize} entries) |
+| `tokenizer/vocab.json` | Plain token→id vocabulary |
+| `tokenizer/special_tokens_map.json` | Special token map |
+| `tokenizer/cognify_tokenizer.json` | Native byte-BPE tokenizer file (merge list; what the model itself loads) |
 | `train_config.json` | llama.cpp finetune-style hyperparameter config |
 | `finetune.sh` | Ready-to-run `llama-finetune` (LoRA) command |
 | `quantize.sh` | `llama-quantize` pipeline → Q4_K_M / Q5_K_M / Q8_0 |

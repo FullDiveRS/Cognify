@@ -14,7 +14,65 @@ public sealed record WebLink(string Text, string Url);
 /// the page title, the readable text (scripts, styles, navigation and other
 /// chrome stripped out) and the outbound links.
 /// </summary>
-public sealed record WebPage(string Url, string Title, string Text, IReadOnlyList<WebLink> Links);
+public sealed record WebPage(string Url, string Title, string Text, IReadOnlyList<WebLink> Links)
+{
+    /// <summary>Short single-line summary used in reports.</summary>
+    public string Excerpt(int max = 260) =>
+        Text.Length <= max ? Text : Text[..max].TrimEnd() + "...";
+}
+
+/// <summary>
+/// Tuning for web exploration: how many pages one exploration may read,
+/// whether it walks links at all, and how much text is kept per page.
+/// Fluent so builders read like sentences — <c>new WebExplorationOptions().Pages(4)</c>.
+/// </summary>
+public sealed class WebExplorationOptions
+{
+    /// <summary>How many pages one exploration reads at most (the starting
+    /// page included). Default 2, clamped 1..6 — explorations must never
+    /// crawl away.</summary>
+    public int MaxPages { get; set; } = 2;
+
+    /// <summary>Readable text kept per page, in characters.</summary>
+    public int MaxPageChars { get; set; } = 4000;
+
+    /// <summary>Whether the explorer may step through in-page links at all.
+    /// False reads exactly the one starting page.</summary>
+    public bool FollowLinks { get; set; } = true;
+
+    /// <summary>Whether a successful web SEARCH also reads into the best
+    /// result's page (the "I also read into ..." learning step). Off makes
+    /// search snippet-only.</summary>
+    public bool SearchPageReading { get; set; } = true;
+
+    /// <summary>Fluent setter: <see cref="MaxPages"/> (clamped 1..6).</summary>
+    public WebExplorationOptions Pages(int pages)
+    {
+        MaxPages = Math.Clamp(pages, 1, 6);
+        return this;
+    }
+
+    /// <summary>Fluent setter: <see cref="FollowLinks"/>.</summary>
+    public WebExplorationOptions Follow(bool follow = true)
+    {
+        FollowLinks = follow;
+        return this;
+    }
+
+    /// <summary>Fluent setter: <see cref="SearchPageReading"/>.</summary>
+    public WebExplorationOptions Explore(bool enabled = true)
+    {
+        SearchPageReading = enabled;
+        return this;
+    }
+
+    /// <summary>Fluent setter: <see cref="MaxPageChars"/>.</summary>
+    public WebExplorationOptions Chars(int maxChars)
+    {
+        MaxPageChars = Math.Clamp(maxChars, 200, 20000);
+        return this;
+    }
+}
 
 /// <summary>
 /// The result of exploring the web starting at one url: every page read,
@@ -54,6 +112,15 @@ public sealed class HttpWebPageFetcher : IWebPageFetcher
 {
     private readonly HttpClient _http;
 
+    /// <summary>
+    /// A descriptive bot User-Agent used as a FALLBACK. Some sites
+    /// (Wikimedia among them) 403 the fake-Chrome UA from datacenter IPs but
+    /// happily serve an honest, descriptive bot agent — their policy prefers
+    /// identifiable clients over spoofed browsers.
+    /// </summary>
+    public const string BotUserAgent =
+        "Mozilla/5.0 (compatible; CognifyBot/2.1; +https://github.com/FullDiveRS/Cognify)";
+
     /// <summary>Creates the fetcher (owner of its own HttpClient).</summary>
     public HttpWebPageFetcher(TimeSpan? timeout = null)
     {
@@ -67,11 +134,29 @@ public sealed class HttpWebPageFetcher : IWebPageFetcher
     {
         try
         {
-            using var response = _http.GetAsync(url).ConfigureAwait(false).GetAwaiter().GetResult();
+            return FetchOnce(_http, url);
+        }
+        catch (WebSearchException ex) when (ex.Reason == WebSearchFailure.Blocked)
+        {
+            // One honest-UA retry before giving up — the Wikimedia pattern:
+            // spoofed Chrome from a datacenter IP is refused, a descriptive
+            // bot agent is served.
+            using var bot = new HttpClient { Timeout = _http.Timeout };
+            bot.DefaultRequestHeaders.UserAgent.ParseAdd(BotUserAgent);
+            bot.DefaultRequestHeaders.AcceptLanguage.ParseAdd("en-US,en;q=0.9");
+            return FetchOnce(bot, url);
+        }
+    }
+
+    private static string FetchOnce(HttpClient http, string url)
+    {
+        try
+        {
+            using var response = http.GetAsync(url).ConfigureAwait(false).GetAwaiter().GetResult();
             var body = response.Content.ReadAsStringAsync().ConfigureAwait(false)
                            .GetAwaiter().GetResult();
             if ((int)response.StatusCode == 202 ||
-                response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests ||
+                response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable ||
                 HttpSearchEngineBase.IsAnomalyPage(body))
                 throw new WebSearchException($"the site answered with a bot-check page",
                     WebSearchFailure.Blocked);
@@ -428,6 +513,84 @@ public sealed class WebExplorer
         var combined = string.Join("\n", pages.Select(p => p.Text));
         return new WebExploration(url, pages, combined,
             WebRelevance.KeySentences(combined, keywords));
+    }
+
+    /// <summary>
+    /// SITE exploration: reads a starting page and FOLLOWS its internal links
+    /// (same host only, breadth-first, bounded by <see cref="WebExplorationOptions.MaxPages"/>)
+    /// so the mind is not locked to one page of a big site. When a focus
+    /// suggestion is given ("look for any information on flowers"), the links
+    /// whose address/anchor text best match the focus words are followed
+    /// first — the exploration steers toward what was asked. One unreadable
+    /// page never kills the walk: it is skipped, not fatal.
+    /// </summary>
+    public WebExploration ExploreSite(string startUrl, string? focus = null)
+    {
+        if (!Uri.TryCreate(startUrl, UriKind.Absolute, out var start) ||
+            (start.Scheme != Uri.UriSchemeHttp && start.Scheme != Uri.UriSchemeHttps))
+            throw new WebSearchException($"not a web url: {startUrl}", WebSearchFailure.NoResults);
+
+        var host = start.Host;
+        var pages = new List<WebPage>();
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { Normalize(startUrl) };
+        var queue = new Queue<string>();
+        queue.Enqueue(start.AbsoluteUri);
+
+        var focusWords = focus is null
+            ? Array.Empty<string>()
+            : WebRelevance.Keywords(focus);
+
+        while (queue.Count > 0 && pages.Count < Math.Max(1, _options.MaxPages))
+        {
+            var url = queue.Dequeue();
+            if (!visited.Add(url)) continue;
+
+            WebPage page;
+            try
+            {
+                page = FetchPage(url);
+            }
+            catch (WebSearchException)
+            {
+                continue; // one unreadable page never kills the exploration
+            }
+            if (page.Text.Length < 80) continue;
+
+            pages.Add(page);
+            if (pages.Count >= Math.Max(1, _options.MaxPages)) break;
+            if (!_options.FollowLinks) break;
+
+            // Follow the most focus-promising internal links next (same host).
+            var internalLinks = page.Links
+                .Where(l => SameHost(l.Url, host) && !visited.Contains(l.Url))
+                .Select(l => (Link: l, Score: ScoreLink(l, focusWords)))
+                .Where(x => focusWords.Count == 0 || x.Score > 0)
+                .OrderByDescending(x => x.Score)
+                .Select(x => x.Link);
+            foreach (var link in internalLinks.Take(4))
+                queue.Enqueue(link.Url);
+        }
+
+        var siteText = string.Join("\n", pages.Select(p => p.Text));
+        return new WebExploration(startUrl, pages, siteText,
+            WebRelevance.KeySentences(siteText, focusWords));
+    }
+
+    /// <summary>How well a link's address + anchor text matches the focus
+    /// words (0 when no focus was given — plain breadth order then). Uses the
+    /// same plural/singular fold as relevance scoring, so "flowers" matches
+    /// the "Flower" link.</summary>
+    internal static int ScoreLink(WebLink link, IReadOnlyList<string> focusWords)
+    {
+        if (focusWords.Count == 0) return 0;
+        var haystack = $"{link.Url} {link.Text}";
+        return focusWords.Count(w => WebRelevance.Has(haystack, w));
+    }
+
+    private static bool SameHost(string url, string host)
+    {
+        try { return new Uri(url).Host.Equals(host, StringComparison.OrdinalIgnoreCase); }
+        catch (UriFormatException) { return false; }
     }
 
     private static string Normalize(string url) =>

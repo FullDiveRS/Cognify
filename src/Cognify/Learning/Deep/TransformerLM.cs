@@ -50,6 +50,17 @@ public sealed record TransformerConfig
     /// conversation stay far below this; extra words fall back to &lt;unk&gt;).</summary>
     public int MaxVocab { get; init; } = 2048;
 
+    /// <summary>How text becomes tokens. Word (default) normalizes and looks every
+    /// word up in the dictionary; ByteLevel tokenizes raw UTF-8 bytes — a
+    /// straight byte-to-id map, faster to tokenize, and no text is ever out
+    /// of vocabulary.</summary>
+    public ModelTokenizer Tokenizer { get; init; } = ModelTokenizer.Word;
+
+    /// <summary>Byte-level tokenizer (optionally with trained merges) used when
+    /// <see cref="Tokenizer"/> is <see cref="ModelTokenizer.ByteLevel"/>;
+    /// null means plain bytes.</summary>
+    public ByteLevelTokenizer? ByteTokenizer { get; init; } = null;
+
     /// <summary>Adam batch size in windows.</summary>
     public int BatchSize { get; init; } = 16;
 
@@ -174,8 +185,34 @@ public sealed class TransformerLM
             throw new ArgumentException($"Dim ({_cfg.Dim}) must be divisible by Heads ({_cfg.Heads}).");
         if (_cfg.Loop < 1 || _cfg.Loop > 8)
             throw new ArgumentException($"Loop ({_cfg.Loop}) must be between 1 and 8 (1 = classic architecture).");
+        if (_cfg.Tokenizer == ModelTokenizer.ByteLevel) InitByteVocab();
         _rng = new Random(_cfg.Seed);
         Allocate();
+    }
+
+    private ByteLevelTokenizer _bpe = new();
+
+    /// <summary>
+    /// Byte-level mode: the vocabulary is FIXED — specials, all 256 bytes and
+    /// the trained merges — so observation never grows it and encoding never
+    /// touches a dictionary. Token strings use the byte↔unicode map so they
+    /// stay printable in exports and snapshots. Must run before Allocate.
+    /// </summary>
+    private void InitByteVocab()
+    {
+        _bpe = _cfg.ByteTokenizer ?? new ByteLevelTokenizer();
+        _vocab.Clear();
+        _index.Clear();
+        foreach (var tok in ByteLevelTokenizer.SpecialTokens) AddVocabSlot(tok);
+        for (int b = 0; b < 256; b++) AddVocabSlot(ByteMapper.TextForByte((byte)b));
+        for (int i = 0; i < _bpe.MergeCount; i++)
+            AddVocabSlot(_bpe.PieceText(ByteLevelTokenizer.MergeBase + i));
+    }
+
+    private void AddVocabSlot(string token)
+    {
+        _vocab.Add(token);
+        _index[token] = _vocab.Count - 1;
     }
 
     private void Allocate()
@@ -322,10 +359,19 @@ public sealed class TransformerLM
             {
                 _buffer.Enqueue(sentence);
                 added++;
-                var words = Tokenize(sentence);
-                _tokensObserved += words.Length;
-                _tokensSinceTrain += words.Length;
-                foreach (var w in words) EnsureWord(w);
+                if (_cfg.Tokenizer == ModelTokenizer.Word)
+                {
+                    var words = Tokenize(sentence);
+                    _tokensObserved += words.Length;
+                    _tokensSinceTrain += words.Length;
+                    foreach (var w in words) EnsureWord(w);
+                }
+                else
+                {
+                    int count = _bpe.Encode(sentence).Length;
+                    _tokensObserved += count;
+                    _tokensSinceTrain += count;
+                }
             }
             while (_buffer.Count > MaxBufferedSentences) _buffer.Dequeue();
         }
@@ -336,6 +382,7 @@ public sealed class TransformerLM
 
     private void EnsureWord(string word)
     {
+        if (_cfg.Tokenizer == ModelTokenizer.ByteLevel) return; // fixed byte vocabulary
         if (_index.ContainsKey(word)) return;
         if (_vocab.Count >= _cfg.MaxVocab) return; // beyond the cap: <unk> covers it
 
@@ -374,11 +421,28 @@ public sealed class TransformerLM
 
     private int EncodeWord(string word) => _index.TryGetValue(word, out var id) ? id : UnkId;
 
+    /// <summary>
+    /// Text → token ids for the configured tokenizer: word mode walks the
+    /// normalized words through the dictionary; byte mode maps UTF-8 bytes
+    /// (collapsing trained merges) straight to ids.
+    /// </summary>
+    private int[] EncodeText(string text)
+    {
+        if (_cfg.Tokenizer == ModelTokenizer.ByteLevel) return _bpe.Encode(text);
+        var words = Tokenize(text ?? "");
+        var ids = new int[words.Length];
+        for (int i = 0; i < words.Length; i++) ids[i] = EncodeWord(words[i]);
+        return ids;
+    }
+
+    /// <summary>Printable text of a token id in either mode (byte pieces in the
+    /// byte↔unicode map form, e.g. a leading space shows as Ġ).</summary>
+    private string TokenText(int id) =>
+        _cfg.Tokenizer == ModelTokenizer.ByteLevel ? _bpe.PieceText(id) : _vocab[id];
+
     private int[] EncodeContext(string context)
     {
-        var words = Tokenize(context ?? "");
-        var ids = new List<int>();
-        foreach (var w in words) ids.Add(EncodeWord(w));
+        var ids = EncodeText(context ?? "").ToList();
         if (ids.Count == 0) ids.Add(BosId);
         if (ids.Count > _cfg.ContextLen) ids = ids.TakeLast(_cfg.ContextLen).ToList();
         return [.. ids];
@@ -430,7 +494,7 @@ public sealed class TransformerLM
         foreach (var sentence in _buffer)
         {
             stream.Add(BosId);
-            foreach (var w in Tokenize(sentence)) stream.Add(EncodeWord(w));
+            foreach (var id in EncodeText(sentence)) stream.Add(id);
             stream.Add(EosId);
         }
         _tokensSinceTrain = 0;
@@ -457,7 +521,7 @@ public sealed class TransformerLM
         foreach (var sentence in _buffer)
         {
             var ids = new List<int> { BosId };
-            foreach (var w in Tokenize(sentence)) ids.Add(EncodeWord(w));
+            foreach (var id in EncodeText(sentence)) ids.Add(id);
             ids.Add(EosId);
 
             int len = ids.Count;
@@ -1339,7 +1403,7 @@ public sealed class TransformerLM
             var candidates = new List<TokenPrediction>();
             for (int i = SpecialCount; i < _vocab.Count; i++)
                 if (probs[i] > 1e-9)
-                    candidates.Add(new TokenPrediction(_vocab[i], probs[i]));
+                    candidates.Add(new TokenPrediction(TokenText(i), probs[i]));
 
             var top = candidates.OrderByDescending(p => p.Probability).Take(count).ToList();
             double raw = top.Sum(p => p.Probability);
@@ -1359,11 +1423,11 @@ public sealed class TransformerLM
         lock (_gate)
         {
             if (_epochsTrained == 0) return 0;
-            var words = Tokenize(text ?? "");
-            if (words.Length == 0) return 0;
+            var encoded = EncodeText(text ?? "");
+            if (encoded.Length == 0) return 0;
 
             var ids = new List<int> { BosId };
-            foreach (var w in words) ids.Add(EncodeWord(w));
+            foreach (var id in encoded) ids.Add(id);
             ids.Add(EosId);
 
             double sum = 0;
@@ -1392,7 +1456,7 @@ public sealed class TransformerLM
         {
             if (_epochsTrained == 0) return "";
             var ids = EncodeContext(prompt).ToList();
-            var produced = new List<string>();
+            var produced = new List<int>();
 
             for (int step = 0; step < Math.Max(1, maxTokens); step++)
             {
@@ -1433,11 +1497,12 @@ public sealed class TransformerLM
                     if (r <= acc) { chosen = i; break; }
                 }
                 if (chosen == EosId) break;
-                var word = chosen < _vocab.Count ? _vocab[chosen] : UnkTok;
-                produced.Add(word);
+                produced.Add(chosen);
                 ids.Add(chosen);
             }
-            return string.Join(" ", produced);
+            if (_cfg.Tokenizer == ModelTokenizer.ByteLevel)
+                return _bpe.Decode(produced); // pieces are bytes: join them, not with spaces
+            return string.Join(" ", produced.Select(id => id < _vocab.Count ? _vocab[id] : UnkTok));
         }
     }
 
@@ -1463,7 +1528,7 @@ public sealed class TransformerLM
             {
                 if (string.IsNullOrWhiteSpace(line)) continue;
                 var ids = new List<int> { BosId };
-                foreach (var w in Tokenize(line)) ids.Add(EncodeWord(w));
+                foreach (var id in EncodeText(line)) ids.Add(id);
                 ids.Add(EosId);
 
                 int len = ids.Count;
@@ -1526,6 +1591,8 @@ public sealed class TransformerLM
         public double LearningRate { get; set; }
         public int Seed { get; set; }
         public int MaxVocab { get; set; }
+        public int Tokenizer { get; set; }
+        public List<List<string>>? ByteMerges { get; set; }
         public List<string>? Vocab { get; set; }
         public List<double[]>? Wte { get; set; }
         public List<double[]>? Wpe { get; set; }
@@ -1571,6 +1638,14 @@ public sealed class TransformerLM
     /// architecture she trained (not the current defaults).
     /// Returns null when the payload is not a valid model JSON.
     /// </summary>
+    /// <summary>Rebuilds a byte tokenizer from its snapshot's merge texts (null on any mismatch).</summary>
+    internal static ByteLevelTokenizer? ByteTokenizerFromMerges(List<List<string>>? merges)
+    {
+        if (merges is null) return null;
+        var pairs = ByteLevelTokenizer.MergesFromTexts(merges);
+        return pairs is null ? null : ByteLevelTokenizer.FromMerges(pairs);
+    }
+
     public static TransformerConfig? ConfigFromJson(string json)
     {
         if (string.IsNullOrWhiteSpace(json)) return null;
@@ -1585,6 +1660,8 @@ public sealed class TransformerLM
                 ContextLen = dto.ContextLen, FfnMult = dto.FfnMult,
                 Dropout = dto.Dropout, LearningRate = dto.LearningRate,
                 Seed = dto.Seed, MaxVocab = dto.MaxVocab,
+                Tokenizer = (ModelTokenizer)Math.Max(0, dto.Tokenizer),
+                ByteTokenizer = ByteTokenizerFromMerges(dto.ByteMerges),
             };
         }
         catch (JsonException)
@@ -1604,6 +1681,11 @@ public sealed class TransformerLM
                 ContextLen = _cfg.ContextLen, FfnMult = _cfg.FfnMult,
                 Dropout = _cfg.Dropout, LearningRate = _cfg.LearningRate,
                 Seed = _cfg.Seed, MaxVocab = _cfg.MaxVocab,
+                Tokenizer = (int)_cfg.Tokenizer,
+                ByteMerges = _cfg.Tokenizer == ModelTokenizer.ByteLevel
+                    ? [.. _bpe.Merges.Select(pair => new List<string>
+                        { _bpe.PieceText(pair.Left), _bpe.PieceText(pair.Right) })]
+                    : null,
                 Vocab = [.. _vocab],
                 Wte = R(_wte).ToList(),
                 Wpe = R(_wpe).ToList(),
@@ -1642,7 +1724,8 @@ public sealed class TransformerLM
             if (dto?.Vocab is null || dto.Wte is null || dto.Wpe is null || dto.Blocks is null)
                 return false;
             if (dto.Dim != _cfg.Dim || dto.Heads != _cfg.Heads || dto.Layers != _cfg.Layers ||
-                (dto.Loop == 0 ? 1 : dto.Loop) != _cfg.Loop || dto.ContextLen != _cfg.ContextLen)
+                (dto.Loop == 0 ? 1 : dto.Loop) != _cfg.Loop || dto.ContextLen != _cfg.ContextLen ||
+                dto.Tokenizer != (int)_cfg.Tokenizer)
                 return false;
 
             lock (_gate)
