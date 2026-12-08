@@ -52,6 +52,7 @@ public sealed class DeepNet
     private readonly Random _rng;
     private readonly object _gate = new();
 
+    /// <summary>Rebuilds a network around pre-built weights and biases (the deserialization path).</summary>
     private DeepNet(double[][][] weights, double[][] biases, int input, int output,
         DeepActivation hiddenAct, DeepOutput outputAct, double dropout, double l2, int seed)
     {
@@ -111,8 +112,10 @@ public sealed class DeepNet
 
     // He initialization (He et al. 2015): std = sqrt(2 / fanIn) — keeps
     // activation variance stable through deep stacks of ReLU/GELU layers.
+    /// <summary>He-init standard deviation sqrt(2 / fanIn); keeps activation variance stable through ReLU/GELU stacks.</summary>
     private static double HeStd(int fanIn) => Math.Sqrt(2.0 / Math.Max(1, fanIn));
 
+    /// <summary>Box-Muller Gaussian sample scaled by <paramref name="std"/>, drawn from the network's seeded RNG.</summary>
     private double Gaussian(double std)
     {
         // Box-Muller
@@ -146,6 +149,7 @@ public sealed class DeepNet
     // Activations
     // ------------------------------------------------------------------
 
+    /// <summary>Applies the selected hidden-layer activation to a pre-activation value.</summary>
     private static double Activate(DeepActivation act, double x) => act switch
     {
         DeepActivation.ReLU => x > 0 ? x : 0,
@@ -153,6 +157,10 @@ public sealed class DeepNet
         _ => Math.Tanh(x),
     };
 
+    /// <summary>
+    /// Derivative of the hidden activation, given the pre-activation <paramref name="z"/> and
+    /// the applied activation <paramref name="a"/> (ReLU/GELU differentiate by z, tanh by a).
+    /// </summary>
     private static double ActivateGrad(DeepActivation act, double z, double a) => act switch
     {
         DeepActivation.ReLU => z > 0 ? 1 : 0,
@@ -179,6 +187,7 @@ public sealed class DeepNet
         return 0.5 * (1 + t) + 0.5 * x * dt;
     }
 
+    /// <summary>Logistic sigmoid with the input clamped to ±20 so the exponential never overflows.</summary>
     private static double Sigmoid(double x) => 1.0 / (1.0 + Math.Exp(-Math.Clamp(x, -20, 20)));
 
     // ------------------------------------------------------------------
@@ -206,11 +215,18 @@ public sealed class DeepNet
         }
     }
 
+    /// <summary>Allocates one nullable mask row per layer, filled in by forward passes during training.</summary>
     private double[]?[] NewMask() => new double[_weights.Length][];
 
     // Forward pass keeping per-layer pre-activations and activations.
     // When training and dropout > 0, scratchMask receives one mask row per
     // hidden layer (scaled by 1/(1-p)) so backward can reuse it.
+    /// <summary>
+    /// Runs one sample through every layer, recording pre-activations and activations for
+    /// backprop. In training, hidden layers apply inverted dropout (survivors scaled by
+    /// 1/(1-p), masks stored for reuse); the output layer never drops, and a softmax head
+    /// is normalized after the final layer.
+    /// </summary>
     private (double[] Output, double[][] Activations, double[][] PreActs, double[]?[] Masks) Forward(
         double[] input, bool training, double[]?[]? scratchMask)
     {
@@ -285,6 +301,11 @@ public sealed class DeepNet
         return TrainVectors(X, Y, epochs, learningRate, batchSize);
     }
 
+    /// <summary>
+    /// Shared mini-batch loop behind both Train overloads: shuffles the sample order each
+    /// epoch, trains batch by batch under the gate lock, advances the epoch/sample counters
+    /// and returns the mean loss of the final epoch.
+    /// </summary>
     private double TrainVectors(double[][] X, double[][] Y, int epochs, double learningRate, int batchSize)
     {
         if (X.Length != Y.Length)
@@ -333,6 +354,7 @@ public sealed class DeepNet
         return TrainVectors(X, Y, epochs, learningRate, batchSize);
     }
 
+    /// <summary>Fisher-Yates shuffle of the epoch's sample order (uses the shared RNG, not the network's seeded one).</summary>
     private static void Shuffle(int[] order)
     {
         for (int i = order.Length - 1; i > 0; i--)
@@ -343,6 +365,15 @@ public sealed class DeepNet
     }
 
     // One mini-batch: forward every sample, backprop, Adam step.
+    /// <summary>
+    /// One mini-batch of training: forward pass per sample, output gradient from
+    /// softmax+cross-entropy or sigmoid/linear+MSE, backpropagation through all layers,
+    /// then an Adam step per layer with L2 weight decay. Returns the loss summed over
+    /// the batch.
+    /// </summary>
+    /// <param name="start">Inclusive start index into <paramref name="order"/> for this batch.</param>
+    /// <param name="end">Exclusive end index into <paramref name="order"/>.</param>
+    /// <param name="lr">Learning rate for the Adam step.</param>
     private double TrainBatchInner(double[][] X, double[][] Y, int[] order, int start, int end, double lr)
     {
         int depth = _weights.Length;
@@ -453,19 +484,36 @@ public sealed class DeepNet
     // Optimizer moments are not persisted (a fresh Adam restarts cleanly).
     // ------------------------------------------------------------------
 
+    /// <summary>
+    /// JSON payload shared by <see cref="Serialize"/> and <see cref="Deserialize"/>: weights,
+    /// biases, architecture and hyperparameters. Adam's moment buffers are not persisted;
+    /// a reloaded network restarts its optimizer cleanly.
+    /// </summary>
     private sealed class NetDto
     {
+        /// <summary>Input dimension.</summary>
         public int Input { get; set; }
+        /// <summary>Output dimension.</summary>
         public int Output { get; set; }
+        /// <summary>Hidden layer widths in order; empty for a plain linear model.</summary>
         public List<int>? Hidden { get; set; }
+        /// <summary>Hidden-layer activation name (a <see cref="DeepActivation"/> value).</summary>
         public string HiddenAct { get; set; } = "GELU";
+        /// <summary>Output-layer activation name (a <see cref="DeepOutput"/> value).</summary>
         public string OutputAct { get; set; } = "Sigmoid";
+        /// <summary>Inverted dropout probability; 0 when disabled.</summary>
         public double Dropout { get; set; }
+        /// <summary>L2 weight-decay coefficient.</summary>
         public double L2 { get; set; }
+        /// <summary>RNG seed the network was created with.</summary>
         public int Seed { get; set; }
+        /// <summary>Bias vectors, one row per layer.</summary>
         public List<double[]>? Biases { get; set; }
+        /// <summary>Weight matrices — per layer, one row of fan-in weights per unit.</summary>
         public List<List<double[]>>? Weights { get; set; }
+        /// <summary>Epochs completed before the network was saved.</summary>
         public int EpochsTrained { get; set; }
+        /// <summary>Training samples seen before the network was saved.</summary>
         public long SamplesSeen { get; set; }
     }
 

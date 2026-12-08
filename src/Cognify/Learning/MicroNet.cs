@@ -183,9 +183,13 @@ public sealed class MicroNet
 
     private sealed class NetDto
     {
+        /// <summary>First-layer weights [hidden x input].</summary>
         public double[][]? W1 { get; set; }
+        /// <summary>Second-layer weights [output x hidden].</summary>
         public double[][]? W2 { get; set; }
+        /// <summary>First-layer biases [hidden].</summary>
         public double[]? B1 { get; set; }
+        /// <summary>Second-layer biases [output].</summary>
         public double[]? B2 { get; set; }
     }
 }

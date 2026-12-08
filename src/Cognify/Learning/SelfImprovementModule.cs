@@ -124,6 +124,8 @@ public sealed class SelfImprovementModule : CognitiveModuleBase
 
     // Cues that grade the previous reply. Deliberately conservative — a
     // false "dislike" would suppress good wordings.
+    /// <summary>Phrases in the user's next message that read as approval of
+    /// the previous reply (e.g. "good job", "thanks").</summary>
     public static readonly string[] PositiveCues =
     {
         "good job", "well done", "nice work", "that's right", "thats right",
@@ -133,6 +135,8 @@ public sealed class SelfImprovementModule : CognitiveModuleBase
         "you're smart", "you are smart", "clever", "proud of you",
     };
 
+    /// <summary>Phrases in the user's next message that read as disapproval
+    /// of the previous reply (e.g. "wrong", "stop saying").</summary>
     public static readonly string[] NegativeCues =
     {
         "wrong", "incorrect", "not right", "that's not", "thats not",
@@ -346,10 +350,15 @@ public sealed class SelfImprovementModule : CognitiveModuleBase
 
     private sealed class Dto
     {
+        /// <summary>Tracked templates as [key, score] rows (score in -1..1).</summary>
         public List<string[]>? Templates { get; set; } // [key, score]
+        /// <summary>Conversation turns observed at snapshot time.</summary>
         public int Cycles { get; set; }
+        /// <summary>Approval signals detected at snapshot time.</summary>
         public int Positives { get; set; }
+        /// <summary>Disapproval signals detected at snapshot time.</summary>
         public int Negatives { get; set; }
+        /// <summary>Trained sayings pruned so far.</summary>
         public int PrunedSayings { get; set; }
     }
 

@@ -102,47 +102,78 @@ public sealed class MindSnapshot
     /// <summary>Serializable memory record.</summary>
     public sealed class MemoryDto
     {
+        /// <summary>Which store the memory lived in — the <c>MemoryKind</c> name
+        /// ("ShortTerm", "LongTerm", "Episodic"); unknown names restore as long-term.</summary>
         public string Kind { get; set; } = "ShortTerm";
+        /// <summary>The remembered content.</summary>
         public string Content { get; set; } = string.Empty;
+        /// <summary>How important the memory was when formed (0..1); drives consolidation.</summary>
         public double Importance { get; set; }
+        /// <summary>Recall strength at capture time (0..1) — decays over time, is boosted
+        /// by recall, and is preserved so the restored mind keeps aged memories.</summary>
         public double Strength { get; set; }
+        /// <summary>When the memory was formed.</summary>
         public DateTimeOffset CreatedAt { get; set; }
+        /// <summary>When the memory was last recalled; null if never recalled.</summary>
         public DateTimeOffset? LastRecalledAt { get; set; }
+        /// <summary>How many times the memory has been recalled (rehearsal count).</summary>
         public int RecallCount { get; set; }
+        /// <summary>Name of the emotion attached when the memory formed, or null for none.</summary>
         public string? EmotionType { get; set; }
+        /// <summary>Intensity of the attached emotion (0..1); 0.75+ marks a flashbulb memory.</summary>
         public double EmotionIntensity { get; set; }
+        /// <summary>Where the memory came from ("taught", "observed", "event"...), or null.</summary>
         public string? Source { get; set; }
     }
 
     /// <summary>Serializable logic rule.</summary>
     public sealed class RuleDto
     {
+        /// <summary>Premise patterns, each a (subject, predicate, object) triple;
+        /// the rule fires when all of them match known facts.</summary>
         public List<string[]> When { get; set; } = new();
+        /// <summary>The conclusion (subject, predicate, object) asserted when the premises hold.</summary>
         public string[] Then { get; set; } = Array.Empty<string>();
+        /// <summary>Trust level of the rule; inferred conclusions inherit it.</summary>
         public double Confidence { get; set; }
+        /// <summary>Where the rule came from ("taught", "parsed"...), or null.</summary>
         public string? Source { get; set; }
     }
 
     /// <summary>Serializable goal.</summary>
     public sealed class GoalDto
     {
+        /// <summary>Goal name.</summary>
         public string Name { get; set; } = string.Empty;
+        /// <summary>Human-readable description of what the mind wants.</summary>
         public string Description { get; set; } = string.Empty;
+        /// <summary>Priority 0..1 — higher priority goals win the focus slot.</summary>
         public double Priority { get; set; }
+        /// <summary>Progress made so far (0..Target).</summary>
         public double Progress { get; set; }
+        /// <summary>Progress value that completes the goal (defaults to 1).</summary>
         public double Target { get; set; } = 1.0;
+        /// <summary>Lifecycle status as the <c>GoalStatus</c> integer: 0 active, 1 achieved, 2 abandoned.</summary>
         public int Status { get; set; }
+        /// <summary>Tags tying the goal to drives and planning strategies.</summary>
         public List<string> Tags { get; set; } = new();
+        /// <summary>Optional deadline; overdue goals get an urgency boost.</summary>
         public DateTimeOffset? Deadline { get; set; }
     }
 
     /// <summary>Serializable learning statistics.</summary>
     public sealed class LearningStatsDto
     {
+        /// <summary>Total reinforcement events the learning module has processed.</summary>
         public int TotalExperiences { get; set; }
+        /// <summary>Number of gradient-descent training steps performed.</summary>
         public int TrainingSteps { get; set; }
+        /// <summary>Exponential moving average of reward (-1..1).</summary>
         public double AverageReward { get; set; }
+        /// <summary>Most recent training loss (mean squared error).</summary>
         public double LastLoss { get; set; }
+        /// <summary>Current exploration rate (epsilon), restored so the
+        /// explore/exploit schedule resumes where it left off.</summary>
         public double ExplorationRate { get; set; }
 
         /// <summary>Symbolic/neural blend weight (0 = all symbolic, 1 = all neural).</summary>
@@ -152,9 +183,14 @@ public sealed class MindSnapshot
     /// <summary>Serializable semantic (embedding) memory entry.</summary>
     public sealed class SemanticDto
     {
+        /// <summary>The stored text — a thought, observation or reply worth finding again.</summary>
         public string Text { get; set; } = string.Empty;
+        /// <summary>Embedding vector of the text; cosine similarity against it
+        /// powers "find thoughts like this" recall.</summary>
         public List<double> Vector { get; set; } = new();
+        /// <summary>Category tag — the stimulus kind the entry came from (e.g. "conversation").</summary>
         public string Tag { get; set; } = string.Empty;
+        /// <summary>When the entry was captured.</summary>
         public DateTimeOffset CreatedAt { get; set; }
     }
 

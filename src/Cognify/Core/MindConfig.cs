@@ -1168,4 +1168,87 @@ public sealed class MindConfig
 
     /// <summary>Media generation options.</summary>
     public GenerationOptions Generation { get; set; } = new();
+
+    /// <summary>Agentic coding: the plan → draft → audit → revise → verify loop.</summary>
+    public CodingAgentOptions CodingAgent { get; set; } = new();
+
+    /// <summary>Data analytics &amp; research: table stats, correlation, regression, summaries.</summary>
+    public DataAnalyticsOptions DataAnalytics { get; set; } = new();
+
+    /// <summary>Music generation: composed pieces rendered as WAV + MIDI.</summary>
+    public MusicOptions Music { get; set; } = new();
+
+    /// <summary>Cyber security (defensive): code audits, password strength, log screening.</summary>
+    public SecurityOptions Security { get; set; } = new();
+
+    /// <summary>Real-time translation &amp; transcription (offline phrasebook + DTW commands).</summary>
+    public TranslationOptions Translation { get; set; } = new();
+}
+
+/// <summary>Options for the agentic-coding module.</summary>
+public sealed class CodingAgentOptions
+{
+    /// <summary>Whether the module is enabled.</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>Longest accepted code line before the audit flags it.</summary>
+    public int LongLineLimit { get; set; } = 100;
+
+    /// <summary>Fluent setter: <see cref="Enabled"/>.</summary>
+    public CodingAgentOptions Enable(bool value) { Enabled = value; return this; }
+}
+
+/// <summary>Options for the data-analytics module.</summary>
+public sealed class DataAnalyticsOptions
+{
+    /// <summary>Whether the module is enabled.</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>Z-score above which a value counts as an outlier.</summary>
+    public double OutlierZ { get; set; } = 2.5;
+
+    /// <summary>Fluent setter: <see cref="Enabled"/>.</summary>
+    public DataAnalyticsOptions Enable(bool value) { Enabled = value; return this; }
+}
+
+/// <summary>Options for the music module.</summary>
+public sealed class MusicOptions
+{
+    /// <summary>Whether the module is enabled.</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>Default seed when the stimulus does not carry one.</summary>
+    public int Seed { get; set; } = 7;
+
+    /// <summary>WAV sample rate.</summary>
+    public int SampleRate { get; set; } = 22050;
+
+    /// <summary>Fluent setter: <see cref="Enabled"/>.</summary>
+    public MusicOptions Enable(bool value) { Enabled = value; return this; }
+}
+
+/// <summary>Options for the (defensive) security module.</summary>
+public sealed class SecurityOptions
+{
+    /// <summary>Whether the module is enabled.</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>Failed attempts per source before a brute-force flag.</summary>
+    public int BruteForceThreshold { get; set; } = 5;
+
+    /// <summary>Fluent setter: <see cref="Enabled"/>.</summary>
+    public SecurityOptions Enable(bool value) { Enabled = value; return this; }
+}
+
+/// <summary>Options for the translation/transcription module.</summary>
+public sealed class TranslationOptions
+{
+    /// <summary>Whether the module is enabled.</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>DTW distance above which a speech utterance counts as unknown.</summary>
+    public double RecognitionThreshold { get; set; } = 0.55;
+
+    /// <summary>Fluent setter: <see cref="Enabled"/>.</summary>
+    public TranslationOptions Enable(bool value) { Enabled = value; return this; }
 }

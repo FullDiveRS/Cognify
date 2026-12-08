@@ -263,9 +263,13 @@ public sealed class NextTokenModel
     // ------------------------------------------------------------------
     private sealed class ModelDto
     {
+        /// <summary>Unigrams as [word, count] rows.</summary>
         public List<string[]>? Uni { get; set; }
+        /// <summary>Bigrams as [w1, w2, count] rows.</summary>
         public List<string[]>? Bi { get; set; }   // [w1, w2, count]
+        /// <summary>Trigrams as [w1, w2, w3, count] rows.</summary>
         public List<string[]>? Tri { get; set; }  // [w1, w2, w3, count]
+        /// <summary>Total tokens the model had observed.</summary>
         public long Total { get; set; }
     }
 

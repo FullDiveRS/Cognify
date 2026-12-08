@@ -549,6 +549,76 @@ mind.Process("the system is 0, 1, 2, 3, 4, 5, 6, 7, 8, 9. if i have no apples an
 
 If something was never taught and cannot be derived, the mind says so honestly (or, with tools attached, transparently peeks at the calculator — word problems included: "I have not been taught that one yet, so I used the calculator: You start with 4 apples, and all of that works out to 7 apples..."). Unlabeled questions ("yume what is 2 + 2") never leak into the fact parser, conditionals ("if i have no apples..."), existentials ("there is a 10 based number system") and "can be" copulas never become garbage facts — so "learned N new thing(s)" counts stay honest — and teaching confirmations are rotated at the TEMPLATE level: "learned 1 new thing" and "learned 3 new things" count as the same line, so the same sentence shape never comes out twice in a row.
 
+## The model workshop — train existing models, translate weights, edit single bytes
+
+New in this fork: `Cognify.Learning.WeightIO` + `Cognify.Learning.ModelLab` turn an
+existing `TransformerLM` (or the one inside your mind) into something you can keep
+training, graft new features onto, and edit weight-by-weight — or BYTE-by-byte:
+
+```csharp
+var lab = new ModelLab(new TransformerLM(new TransformerConfig {
+    Dim = 32, Layers = 1, Tokenizer = ModelTokenizer.ByteLevel }));
+
+// 1. train an existing model more — and fine-tune gently
+lab.Train(new[] { "hello world", "more corpus ..." }, TransformerTrainOptions.For(6));
+var report = lab.FineTune(new[] { "fresh sentences in the same style" });
+
+// 2. translate external weights INTO the model — safetensors / .npy / .npz /
+//    GGUF bytes, GPT-2 or Llama-style names, fused-QKV split, vocab reconciliation
+var tensors = SafetensorsReader.Load(File.ReadAllBytes("checkpoint.safetensors"));
+var translateReport = ExternalWeightTranslator.Translate(lab.Model, tensors, "gpt2");
+Console.WriteLine(translateReport.Summary());
+
+// 3. attach a NEW FEATURE to the trained model — a softmax head trained on the
+//    model's own embeddings, base weights untouched
+lab.AttachFeature("intent",
+    new[] { "book a flight", "what time is it" },
+    new[] { "booking", "question" });
+var (label, probs) = lab.PredictFeature("intent", "book a flight");
+
+// 4. edit single weights — assigned or added — or single BYTES
+var store = lab.Weights();                       // byte-addressable WeightStore
+store.Set("cognify.transformer.wte", 0, 0.5);    // assign one weight
+store.AddWeight("cognify.transformer.wte", 1, 0.01);
+store.SetByte("cognify.transformer.wte", 2, 0x3F); // patch one raw byte
+lab.ApplyWeights(store);
+
+// 5. one weight per BYTE as an inference bias (byte-level models)
+lab.SetByteWeights(new ByteWeightTable().Assign(122 /* 'z' */, 5.0));
+
+// 6. checkpoint everything — architecture, weights, heads, byte weights
+lab.Checkpoint("my-model.cogckpt");              // Restore() rebuilds it all
+```
+
+`WeightStore` round-trips through the compact `.cogw` container, and
+`SafetensorsReader` / `NumpyIo` / `GgufWeights` read the outside world's
+formats (F32/F16/Q8_0 for GGUF), so Cognify weights move both ways.
+
+## Five new capability packs
+
+Enable with `WithCodingAgent()`, `WithDataAnalytics()`, `WithMusic()`,
+`WithSecurity()` and `WithTranslation()` — each one responds through the
+standard cognitive cycle and parks its full report in `context.Bag`:
+
+| Pack | What it actually does |
+|---|---|
+| **Agentic coding** (`Cognify.CodingAgent`) | PLAN → DRAFT → AUDIT → REVISE → VERIFY: scaffolds functions/classes/scripts, audits with static checks (bracket balance, shadowed builtins, debug prints, TODOs, docstrings, long lines), applies the safe repairs, shows the whole trace |
+| **Data analytics & research** (`Cognify.DataAnalytics`) | CSV/TSV parsing with delimiter sniffing, per-column stats, Pearson correlations, least-squares regression with r², z-score outliers, frequency-keyed document summaries |
+| **Music generation** (`Cognify.Music`) | Mood → chord progression, intro/verse/chorus/outro structure, melody + bass + arpeggio voices — rendered to 16-bit WAV through its own synth voices AND a Type-1 Standard MIDI File; deterministic per seed |
+| **Cyber security (defensive)** (`Cognify.Security`) | 12 audit rules with severity + fix per finding (SQLi concatenation, eval/exec, shell=True, hardcoded credentials, weak hashing, disabled TLS, XSS sinks, …), leetspeak-aware password strength, log screening for brute-force bursts |
+| **Real-time translation & transcription** (`Cognify.Translation`) | Offline phrasebook + word-dictionary translation (EN ↔ ES/FR/DE/ZH) with coverage reporting, an incremental `StreamTranslator`, and small-vocabulary speech-command recognition — frame features + energy VAD + band-constrained DTW against enrolled templates (assign `WithTranslation(t => /* set Recognizer */)` or use `SpeechRecognizer` directly) |
+
+```csharp
+var mind = MindBuilder.Create("Spike")
+    .WithDataAnalytics().WithMusic().WithSecurity().WithTranslation().Build();
+
+Console.WriteLine(mind.Process(Stimulus.Text("translate \"thank you\" to spanish")).Content);
+// Translation to Spanish: gracias
+
+var music = mind.Process(Stimulus.Text("compose a calm song in A minor"));
+// ... renders a WAV + a MIDI file, seeds in Metadata["seed"]
+```
+
 ## Training your mind — the train option
 
 Activation gives a mind its personality; **training** gives it knowledge *and* vocabulary. `Train` is a bulk teacher that sorts every line it is given into four buckets:
@@ -835,7 +905,7 @@ Cognify/
 │   └── Persistence/           # SQLite mind store (incl. semantic vectors)
 ├── demo/Cognify.Demo/         # interactive console demo (try this first!)
 ├── demo/Cognify.Yume/         # minimal "activate an AI named Yume" walkthrough
-└── tests/Cognify.Tests/       # 345 xUnit tests covering all modules
+└── tests/Cognify.Tests/       # 784 xUnit tests covering all modules
 ```
 
 ## Getting started
@@ -843,7 +913,7 @@ Cognify/
 ```bash
 # Requires the .NET 8 SDK
 dotnet build Cognify.sln
-dotnet test  tests/Cognify.Tests/Cognify.Tests.csproj     # 388 tests
+dotnet test  tests/Cognify.Tests/Cognify.Tests.csproj     # 784 tests
 
 # Interactive demo: teach, ask, show, speak, reward, watch it feel and learn
 dotnet run --project demo/Cognify.Demo
@@ -853,6 +923,10 @@ dotnet run --project demo/Cognify.Yume
 ```
 
 In the demo chat you can use: `/teach <fact>`, `/feel <emotion> <0-1>`, `/reward <number>`, `/see <scene>`, `/hear <words>`, `/similar <text>`, `/generate <Image|Video|Speech|Audio> <prompt>`, `/state`, `/goals`, `/memories`, `/save`, `/exit`.
+
+## IntelliSense-ready documentation
+
+Every public and protected type, method, property, field, enum member, event and constructor in the library carries an XML doc comment — over 2,000 of them — so while you code, Visual Studio / Rider / VS Code hover help and completion popups explain what everything does, what each parameter means (with units, ranges and defaults where they matter) and what a method returns. The csproj enforces it: `GenerateDocumentationFile` is on and `CS1591` ("missing XML comment") is NOT suppressed, so a new public member without a summary fails to build warning-clean. The generated `Cognify.xml` ships next to the DLL, and the same summaries power `docs/DOCUMENTATION.md`.
 
 ## Design notes
 

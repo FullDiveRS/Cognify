@@ -28,10 +28,10 @@ public class MindBuilderTests
     }
 
     [Fact]
-    public void WithAllModules_AttachesAllFourteen()
+    public void WithAllModules_AttachesAllCapabilities()
     {
         using var mind = MindBuilder.Create("Full").WithAllModules().Build();
-        Assert.Equal(15, mind.Modules.Count); // the 14 capabilities + the self-improvement module riding on learning
+        Assert.Equal(20, mind.Modules.Count); // the 19 capabilities + the self-improvement module riding on learning
         Assert.True(mind.HasModule<Cognify.Emotions.EmotionModule>());
         Assert.True(mind.HasModule<Cognify.Reasoning.ReasoningModule>());
         Assert.True(mind.HasModule<Cognify.Thinking.ThinkingModule>());
@@ -46,6 +46,11 @@ public class MindBuilderTests
         Assert.True(mind.HasModule<Cognify.Tools.ToolModule>());
         Assert.True(mind.HasModule<Cognify.Code.CodeModule>());
         Assert.True(mind.HasModule<Cognify.Generation.MediaGenerationModule>());
+        Assert.True(mind.HasModule<Cognify.CodingAgent.CodingAgentModule>());
+        Assert.True(mind.HasModule<Cognify.DataAnalytics.DataAnalyticsModule>());
+        Assert.True(mind.HasModule<Cognify.Music.MusicModule>());
+        Assert.True(mind.HasModule<Cognify.Security.SecurityModule>());
+        Assert.True(mind.HasModule<Cognify.Translation.TranslationModule>());
     }
 
     [Fact]

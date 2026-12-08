@@ -491,8 +491,11 @@ public static class GifCodec
     /// <summary>The color table plus the lookup that maps 8-bit RGB to its indices.</summary>
     private sealed class BuiltPalette
     {
+        /// <summary>The color table: 3 bytes (R, G, B) per palette entry, zero padded.</summary>
         public required byte[] Table { get; init; }
+        /// <summary>15-bit quantized RGB color → palette index for every possible color.</summary>
         public required byte[] Lookup { get; init; }
+        /// <summary>Color-table bit width (2..8); the LZW minimum code size.</summary>
         public required int Bits { get; init; }
     }
 
@@ -501,6 +504,8 @@ public static class GifCodec
     {
         private const int Bins = 32768; // 5 bits per channel
 
+        /// <summary>Histograms the frames' colors and returns the exact table
+        /// (≤ 256 distinct colors) or a median-cut approximation.</summary>
         public static BuiltPalette Build(IReadOnlyList<PixelBuffer> frames)
         {
             // Histogram over quantized colors, with exact sums for the means.

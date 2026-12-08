@@ -275,8 +275,11 @@ public sealed class ByteLevelTokenizer
 
     private sealed class TokenizerFileDto
     {
+        /// <summary>Format tag; loaders only accept "cognify.byte-bpe".</summary>
         public string Type { get; set; } = "cognify.byte-bpe";
+        /// <summary>File format version.</summary>
         public int Version { get; set; } = 1;
+        /// <summary>The special token strings (must be all four, in id order).</summary>
         public List<string>? Specials { get; set; }
         /// <summary>Each merge as [left, right] piece texts (byte↔unicode mapped, so any byte is representable).</summary>
         public List<List<string>>? Merges { get; set; }

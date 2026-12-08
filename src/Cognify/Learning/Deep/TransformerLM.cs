@@ -12,13 +12,13 @@ namespace Cognify.Learning;
 public sealed record TransformerConfig
 {
     /// <summary>Embedding / residual width (must be divisible by <see cref="Heads"/>).</summary>
-    public int Dim { get; init; } = 32;
+    public int Dim { get; init; } = 16;
 
     /// <summary>Attention heads per block.</summary>
-    public int Heads { get; init; } = 4;
+    public int Heads { get; init; } = 2;
 
     /// <summary>Transformer blocks stacked vertically (the model's depth).</summary>
-    public int Layers { get; init; } = 2;
+    public int Layers { get; init; } = 1;
 
     /// <summary>
     /// Loop Transformer: how many times the block stack is applied per
@@ -32,10 +32,10 @@ public sealed record TransformerConfig
     public int Loop { get; init; } = 1;
 
     /// <summary>Maximum context window in tokens (also the positional table size).</summary>
-    public int ContextLen { get; init; } = 16;
+    public int ContextLen { get; init; } = 12;
 
     /// <summary>FFN hidden width = Dim × FfnMult (the classic 4).</summary>
-    public int FfnMult { get; init; } = 4;
+    public int FfnMult { get; init; } = 2;
 
     /// <summary>Inverted dropout on attention probabilities and FFN activations.</summary>
     public double Dropout { get; init; } = 0.1;
@@ -66,7 +66,7 @@ public sealed record TransformerConfig
 
     /// <summary>Maximum windows sampled per training epoch (bounds CPU time on
     /// large corpora; each epoch sees a fresh random subset).</summary>
-    public int MaxWindowsPerEpoch { get; init; } = 512;
+    public int MaxWindowsPerEpoch { get; init; } = 96;
 
     /// <summary>Gradient clipping (global L2 norm) — keeps tiny-model training stable.</summary>
     public double GradClip { get; init; } = 1.0;
@@ -105,6 +105,8 @@ public sealed record TransformerTrainingReport
     /// <summary>True when Patience stopped the run before all planned epochs.</summary>
     public bool StoppedEarly { get; init; }
 
+    /// <summary>One-line human-readable digest of the pass — epochs, windows,
+    /// loss trajectory, parameter count and duration.</summary>
     public override string ToString() =>
         $"{Epochs} epoch(s) on {Windows} window(s): loss {InitialLoss:F3} -> {FinalLoss:F3} " +
         $"({Parameters:N0} parameters, {Vocabulary} words, {Duration.TotalMilliseconds:F0} ms)";
@@ -158,11 +160,17 @@ public sealed class TransformerLM
 
     private sealed class BlockParams
     {
+        /// <summary>Attention sub-layer's pre-norm LayerNorm affine parameters (gain and bias, both length Dim).</summary>
         public double[] Ln1G = [], Ln1B = [];
+        /// <summary>Query / key / value / output projection weights, each [Dim][Dim].</summary>
         public double[][] Wq = [], Wk = [], Wv = [], Wo = [];
+        /// <summary>Biases of the query / key / value / output projections (length Dim each).</summary>
         public double[] Bq = [], Bk = [], Bv = [], Bo = [];
+        /// <summary>Feed-forward sub-layer's pre-norm LayerNorm affine parameters (gain and bias, length Dim).</summary>
         public double[] Ln2G = [], Ln2B = [];
+        /// <summary>FFN up- and down-projection weights — [FfnDim][Dim] and [Dim][FfnDim].</summary>
         public double[][] F1 = [], F2 = [];
+        /// <summary>Biases of the two FFN projections (lengths FfnDim and Dim).</summary>
         public double[] Bf1 = [], Bf2 = [];
     }
 
@@ -191,6 +199,14 @@ public sealed class TransformerLM
     }
 
     private ByteLevelTokenizer _bpe = new();
+
+    /// <summary>
+    /// Optional per-byte inference bias (a ByteWeightTable flattened to the
+    /// vocabulary, installed via <see cref="SetByteWeights"/>): nudges single
+    /// bytes more or less likely at prediction time WITHOUT touching the
+    /// trained weights — the "one weight per byte, assignable or added" knob.
+    /// </summary>
+    private double[]? _byteBias;
 
     /// <summary>
     /// Byte-level mode: the vocabulary is FIXED — specials, all 256 bytes and
@@ -335,10 +351,10 @@ public sealed class TransformerLM
     public bool ShouldAutoTrain => _tokensSinceTrain >= AutoTrainTokens && _buffer.Count >= 8;
 
     /// <summary>New tokens that trigger a lazy automatic training pass.</summary>
-    public const int AutoTrainTokens = 600;
+    public const int AutoTrainTokens = 800;
 
     /// <summary>Epochs used by the automatic (lazy) training pass.</summary>
-    public const int AutoTrainEpochs = 6;
+    public const int AutoTrainEpochs = 3;
 
     // ------------------------------------------------------------------
     // Observation — the buffer that training draws from
@@ -669,29 +685,49 @@ public sealed class TransformerLM
 
     private sealed class WindowCache
     {
+        /// <summary>Input token ids, already padded to exactly ContextLen.</summary>
         public int[] Tokens = [];
+        /// <summary>Token + positional embeddings entering the block stack — [ContextLen][Dim].</summary>
         public double[][] X0 = [];
+        /// <summary>One cache per block application (stack × loop), in forward order.</summary>
         public List<LayerCache> Layers = [];
+        /// <summary>Final LayerNorm's per-row mean and 1/std, kept for the backward pass.</summary>
         public double[] LnFMean = [], LnFInvStd = [];
+        /// <summary>Final LayerNorm's normalized inputs and outputs — [ContextLen][Dim].</summary>
         public double[][] LnFHat = [], LnFOut = [];
+        /// <summary>Raw logits and softmax probabilities over the vocabulary — [ContextLen][Vocab].</summary>
         public double[][] Logits = [], Probs = [];
     }
 
     private sealed class LayerCache
     {
+        /// <summary>Residual stream entering this block application — [ContextLen][Dim].</summary>
         public double[][] XIn = [];
+        /// <summary>Attention LayerNorm's per-row mean and 1/std (backward pass).</summary>
         public double[] Mean1 = [], InvStd1 = [];
+        /// <summary>Attention LayerNorm's normalized inputs and outputs.</summary>
         public double[][] Ln1Hat = [], Ln1Out = [];
+        /// <summary>Per-position query / key / value projections — [ContextLen][Dim].</summary>
         public double[][] Q = [], K = [], V = [];
+        /// <summary>Attention probabilities after dropout — what the forward pass actually weighted the values with.</summary>
         public double[][][] Attn = [];        // [H][T][T] post-dropout probabilities (what the forward used)
+        /// <summary>Pre-dropout softmax output, same shape — the softmax backward differentiates through these.</summary>
         public double[][][] AttnRaw = [];     // [H][T][T] pre-dropout softmax output (for backward)
+        /// <summary>Inverted dropout mask (0 or 1/keep) on the attention probabilities; null when dropout is off or not training.</summary>
         public double[][][]? AttnMask;        // dropout mask (scaled), null when dropout is off
+        /// <summary>Per-head value mixes concatenated across heads, and the attention output projection — [ContextLen][Dim].</summary>
         public double[][] AttnConcat = [], AttnProj = [];
+        /// <summary>Residual stream after the attention sub-layer (block input + projected attention).</summary>
         public double[][] X2 = [];
+        /// <summary>Feed-forward LayerNorm's per-row mean and 1/std (backward pass).</summary>
         public double[] Mean2 = [], InvStd2 = [];
+        /// <summary>Feed-forward LayerNorm's normalized inputs and outputs.</summary>
         public double[][] Ln2Hat = [], Ln2Out = [];
+        /// <summary>FFN pre-activations and GELU outputs — [ContextLen][FfnDim].</summary>
         public double[][] FPre = [], FGel = [];
+        /// <summary>Inverted dropout mask on the GELU activations; null when dropout is off or not training.</summary>
         public double[][]? FMask;
+        /// <summary>FFN output projection and the block's outgoing residual stream — [ContextLen][Dim].</summary>
         public double[][] FOut = [], XOut = [];
     }
 
@@ -907,18 +943,27 @@ public sealed class TransformerLM
 
     private sealed class GradSet
     {
+        /// <summary>Gradient accumulators for the token and positional embedding tables.</summary>
         public double[][] GWte = [], GWpe = [];
+        /// <summary>Gradient accumulators for the final LayerNorm's gain and bias.</summary>
         public double[] GLnFG = [], GLnFB = [];
+        /// <summary>One gradient set per block, in stack order (loop applications accumulate into their block's slot).</summary>
         public BlockGrads[] Blocks = [];
     }
 
     private sealed class BlockGrads
     {
+        /// <summary>Gradients of the attention sub-layer's LayerNorm gain and bias.</summary>
         public double[] GLn1G = [], GLn1B = [];
+        /// <summary>Gradients of the query / key / value / output projection weights, each [Dim][Dim].</summary>
         public double[][] GWq = [], GWk = [], GWv = [], GWo = [];
+        /// <summary>Gradients of the query / key / value / output projection biases.</summary>
         public double[] GBq = [], GBk = [], GBv = [], GBo = [];
+        /// <summary>Gradients of the feed-forward sub-layer's LayerNorm gain and bias.</summary>
         public double[] GLn2G = [], GLn2B = [];
+        /// <summary>Gradients of the two FFN projection weights.</summary>
         public double[][] GF1 = [], GF2 = [];
+        /// <summary>Gradients of the two FFN projection biases.</summary>
         public double[] GBf1 = [], GBf2 = [];
     }
 
@@ -1398,7 +1443,9 @@ public sealed class TransformerLM
 
             var tokens = EncodeContext(context);
             var cache = ForwardWindow(PadTokens(tokens), training: false);
-            var probs = Softmax(cache.Logits[t - 1]);
+            var probs = Softmax(_byteBias is null
+                ? cache.Logits[t - 1]
+                : BiasedLogits(cache.Logits[t - 1]));
 
             var candidates = new List<TokenPrediction>();
             for (int i = SpecialCount; i < _vocab.Count; i++)
@@ -1462,7 +1509,7 @@ public sealed class TransformerLM
             {
                 var window = ids.Count > _cfg.ContextLen ? ids.TakeLast(_cfg.ContextLen).ToArray() : [.. ids];
                 var cache = ForwardWindow(PadTokens([.. window]), training: false);
-                var logits = cache.Logits[t - 1];
+                var logits = _byteBias is null ? cache.Logits[t - 1] : BiasedLogits(cache.Logits[t - 1]);
 
                 // Temperature sampling over the real word tokens PLUS the
                 // end token — the stop behavior llama.cpp has (EOS is part
@@ -1581,47 +1628,87 @@ public sealed class TransformerLM
 
     private sealed class LmDto
     {
+        /// <summary>Residual width of the serialized model.</summary>
         public int Dim { get; set; }
+        /// <summary>Attention heads per block.</summary>
         public int Heads { get; set; }
+        /// <summary>Transformer blocks in the stack.</summary>
         public int Layers { get; set; }
+        /// <summary>Block-stack applications per forward pass (Loop Transformer depth); 0 appears in pre-loop payloads and is read back as 1.</summary>
         public int Loop { get; set; } = 1;   // 0 in pre-loop payloads → classic architecture
+        /// <summary>Maximum context window in tokens.</summary>
         public int ContextLen { get; set; }
+        /// <summary>FFN hidden width multiplier (hidden width = Dim × FfnMult).</summary>
         public int FfnMult { get; set; }
+        /// <summary>Dropout rate the model was configured with.</summary>
         public double Dropout { get; set; }
+        /// <summary>Adam learning rate from the model's config.</summary>
         public double LearningRate { get; set; }
+        /// <summary>Random seed the model was created with.</summary>
         public int Seed { get; set; }
+        /// <summary>Hard cap on vocabulary size.</summary>
         public int MaxVocab { get; set; }
+        /// <summary>Tokenizer mode as an int (word or byte-level).</summary>
         public int Tokenizer { get; set; }
+        /// <summary>Trained byte-tokenizer merges as piece-text pairs; null in word mode.</summary>
         public List<List<string>>? ByteMerges { get; set; }
+        /// <summary>Vocabulary strings in id order (specials first).</summary>
         public List<string>? Vocab { get; set; }
+        /// <summary>Token embedding table, [Vocab][Dim] — also the tied output head.</summary>
         public List<double[]>? Wte { get; set; }
+        /// <summary>Positional embedding table, [ContextLen][Dim].</summary>
         public List<double[]>? Wpe { get; set; }
+        /// <summary>Per-block weights, in stack order.</summary>
         public List<BlockDto>? Blocks { get; set; }
+        /// <summary>Final LayerNorm gain.</summary>
         public double[]? LnFG { get; set; }
+        /// <summary>Final LayerNorm bias.</summary>
         public double[]? LnFB { get; set; }
+        /// <summary>Rolling training corpus (sentences) carried across saves.</summary>
         public List<string>? Buffer { get; set; }
+        /// <summary>Total tokens the mind has fed the model.</summary>
         public long TokensObserved { get; set; }
+        /// <summary>Training epochs completed before this snapshot.</summary>
         public int EpochsTrained { get; set; }
+        /// <summary>Mean cross-entropy of the most recent training pass (nats/token).</summary>
         public double LastLoss { get; set; }
+        /// <summary>Installed per-byte inference bias, expanded to the full vocabulary; null when unset.</summary>
+        public double[]? ByteWeights { get; set; }
     }
 
     private sealed class BlockDto
     {
+        /// <summary>Attention sub-layer's LayerNorm gain.</summary>
         public double[] Ln1G { get; set; } = [];
+        /// <summary>Attention sub-layer's LayerNorm bias.</summary>
         public double[] Ln1B { get; set; } = [];
+        /// <summary>Query projection weights, [Dim][Dim].</summary>
         public List<double[]> Wq { get; set; } = [];
+        /// <summary>Key projection weights, [Dim][Dim].</summary>
         public List<double[]> Wk { get; set; } = [];
+        /// <summary>Value projection weights, [Dim][Dim].</summary>
         public List<double[]> Wv { get; set; } = [];
+        /// <summary>Attention output projection weights, [Dim][Dim].</summary>
         public List<double[]> Wo { get; set; } = [];
+        /// <summary>Query projection bias.</summary>
         public double[] Bq { get; set; } = [];
+        /// <summary>Key projection bias.</summary>
         public double[] Bk { get; set; } = [];
+        /// <summary>Value projection bias.</summary>
         public double[] Bv { get; set; } = [];
+        /// <summary>Attention output projection bias.</summary>
         public double[] Bo { get; set; } = [];
+        /// <summary>Feed-forward sub-layer's LayerNorm gain.</summary>
         public double[] Ln2G { get; set; } = [];
+        /// <summary>Feed-forward sub-layer's LayerNorm bias.</summary>
         public double[] Ln2B { get; set; } = [];
+        /// <summary>FFN up-projection weights, [FfnDim][Dim].</summary>
         public List<double[]> F1 { get; set; } = [];
+        /// <summary>FFN down-projection weights, [Dim][FfnDim].</summary>
         public List<double[]> F2 { get; set; } = [];
+        /// <summary>FFN up-projection bias.</summary>
         public double[] Bf1 { get; set; } = [];
+        /// <summary>FFN down-projection bias.</summary>
         public double[] Bf2 { get; set; } = [];
     }
 
@@ -1632,12 +1719,6 @@ public sealed class TransformerLM
     private static double[][] U(double[][] m) => m.Select(r => r.ToArray()).ToArray();
     private static double[] UV(double[] v) => (double[])v.Clone();
 
-    /// <summary>
-    /// Reads just the architecture configuration from a serialized model —
-    /// used by persistence so a restored mind gets back the exact
-    /// architecture she trained (not the current defaults).
-    /// Returns null when the payload is not a valid model JSON.
-    /// </summary>
     /// <summary>Rebuilds a byte tokenizer from its snapshot's merge texts (null on any mismatch).</summary>
     internal static ByteLevelTokenizer? ByteTokenizerFromMerges(List<List<string>>? merges)
     {
@@ -1646,6 +1727,13 @@ public sealed class TransformerLM
         return pairs is null ? null : ByteLevelTokenizer.FromMerges(pairs);
     }
 
+    /// <summary>
+    /// Reads just the architecture configuration from a serialized model —
+    /// used by persistence so a restored mind gets back the exact
+    /// architecture she trained (not the current defaults).
+    /// Returns null when the payload is not a valid model JSON.
+    /// </summary>
+    /// <param name="json">A model snapshot as written by <c>Serialize</c>, or any JSON payload carrying the same fields.</param>
     public static TransformerConfig? ConfigFromJson(string json)
     {
         if (string.IsNullOrWhiteSpace(json)) return null;
@@ -1663,6 +1751,201 @@ public sealed class TransformerLM
                 Tokenizer = (ModelTokenizer)Math.Max(0, dto.Tokenizer),
                 ByteTokenizer = ByteTokenizerFromMerges(dto.ByteMerges),
             };
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Installs a per-byte weight table as an inference-time logit bias.
+    /// Accepts a full bias vector matching the vocabulary (byte tables are
+    /// pre-expanded by the caller — specials at 0, merges at 0), or null to
+    /// clear. Byte-level models only: word-mode vocabularies have no byte
+    /// addressing. This biases single bytes at prediction WITHOUT touching
+    /// trained weights.
+    /// </summary>
+    public void SetByteWeights(double[]? bias)
+    {
+        lock (_gate)
+        {
+            if (bias is null) { _byteBias = null; return; }
+            if (_cfg.Tokenizer != ModelTokenizer.ByteLevel)
+                throw new InvalidOperationException(
+                    "Byte weights apply to ByteLevel tokenizer models only.");
+            if (bias.Length != _vocab.Count)
+                throw new ArgumentException(
+                    $"Byte weight vector must match the vocabulary ({_vocab.Count} tokens), got {bias.Length}.");
+            _byteBias = (double[])bias.Clone();
+        }
+    }
+
+    /// <summary>The installed per-byte bias (null when unset).</summary>
+    public double[]? ByteWeights { get { lock (_gate) return _byteBias is null ? null : (double[])_byteBias.Clone(); } }
+
+    private double[] BiasedLogits(double[] logits)
+    {
+        var outp = new double[logits.Length];
+        for (int i = 0; i < logits.Length; i++)
+            outp[i] = logits[i] + (_byteBias is not null && i < _byteBias.Length ? _byteBias[i] : 0);
+        return outp;
+    }
+
+    /// <summary>
+    /// Writes external (already canonicalized) tensors into the live model —
+    /// the write half of the weight-translation pipeline. Names follow
+    /// <see cref="ExportTensors"/> ("cognify.transformer.wte",
+    /// "cognify.transformer.l0.attn.wq", …). Shape-compatible tensors are
+    /// applied in place; the token embedding table is reconciled to the
+    /// vocabulary (missing rows padded with small noise, surplus rows
+    /// truncated); everything else is skipped on mismatch. Returns the
+    /// applied count and resets the Adam state (the old momenta are stale).
+    /// </summary>
+    public int ApplyTensors(IReadOnlyList<(string Name, double[][]? Matrix, double[]? Vector)> tensors,
+                            int padSeed = 42)
+    {
+        int d = _cfg.Dim, ctxLen = _cfg.ContextLen, f = d * _cfg.FfnMult;
+        int applied = 0;
+        lock (_gate)
+        {
+            var rng = new Random(padSeed);
+            foreach (var (name, matrix, vector) in tensors)
+            {
+                if (matrix is null && vector is null) continue;
+                if (name == "cognify.transformer.wte" && matrix is not null)
+                {
+                    // Vocabulary reconciliation: the checkpoint's rows become
+                    // the table — pad unseen rows, truncate surplus.
+                    var rows = new List<double[]>();
+                    foreach (var row in matrix)
+                    {
+                        if (row.Length < d) continue;            // degenerate row
+                        var copy = new double[d];
+                        Array.Copy(row, copy, d);
+                        rows.Add(copy);
+                    }
+                    while (rows.Count < _vocab.Count)
+                    {
+                        var fresh = new double[d];
+                        for (int i = 0; i < d; i++) fresh[i] = NextGaussian(rng) * 0.02;
+                        rows.Add(fresh);
+                    }
+                    if (rows.Count > _vocab.Count) rows.RemoveRange(_vocab.Count, rows.Count - _vocab.Count);
+                    _wte = rows.ToArray();
+                    applied++;
+                    continue;
+                }
+                if (name == "cognify.transformer.wpe" && matrix is not null)
+                {
+                    if (matrix.Length != ctxLen) continue;
+                    bool ok = matrix.All(r => r.Length == d);
+                    if (!ok) continue;
+                    _wpe = matrix.Select(r => (double[])r.Clone()).ToArray();
+                    applied++;
+                    continue;
+                }
+                if (name == "cognify.transformer.lnf.g" && vector is not null && vector.Length == d)
+                { _lnFG = (double[])vector.Clone(); applied++; continue; }
+                if (name == "cognify.transformer.lnf.b" && vector is not null && vector.Length == d)
+                { _lnFB = (double[])vector.Clone(); applied++; continue; }
+
+                // Per-block slots: cognify.transformer.l{L}.<slot>
+                const string prefix = "cognify.transformer.l";
+                if (!name.StartsWith(prefix, StringComparison.Ordinal)) continue;
+                int dotAfterL = name.IndexOf('.', prefix.Length);
+                if (dotAfterL < 0 || !int.TryParse(name.Substring(prefix.Length, dotAfterL - prefix.Length), out int layer))
+                    continue;
+                if (layer < 0 || layer >= _blocks.Length) continue;
+                var b = _blocks[layer];
+                string slot = name[(dotAfterL + 1)..];
+                switch (slot)
+                {
+                    case "attn.wq": if (Ok(b.Wq, matrix)) { Copy(matrix!, b.Wq); applied++; } break;
+                    case "attn.wk": if (Ok(b.Wk, matrix)) { Copy(matrix!, b.Wk); applied++; } break;
+                    case "attn.wv": if (Ok(b.Wv, matrix)) { Copy(matrix!, b.Wv); applied++; } break;
+                    case "attn.wo": if (Ok(b.Wo, matrix)) { Copy(matrix!, b.Wo); applied++; } break;
+                    case "ffn.w1": if (Ok(b.F1, matrix)) { Copy(matrix!, b.F1); applied++; } break;
+                    case "ffn.w2": if (Ok(b.F2, matrix)) { Copy(matrix!, b.F2); applied++; } break;
+                    case "attn.bq": if (VecOk(b.Bq, vector)) { Array.Copy(vector!, b.Bq, d); applied++; } break;
+                    case "attn.bk": if (VecOk(b.Bk, vector)) { Array.Copy(vector!, b.Bk, d); applied++; } break;
+                    case "attn.bv": if (VecOk(b.Bv, vector)) { Array.Copy(vector!, b.Bv, d); applied++; } break;
+                    case "attn.bo": if (VecOk(b.Bo, vector)) { Array.Copy(vector!, b.Bo, d); applied++; } break;
+                    case "ffn.b1": if (VecOk(b.Bf1, vector)) { Array.Copy(vector!, b.Bf1, f); applied++; } break;
+                    case "ffn.b2": if (VecOk(b.Bf2, vector)) { Array.Copy(vector!, b.Bf2, d); applied++; } break;
+                    case "ln1.g": if (VecOk(b.Ln1G, vector)) { Array.Copy(vector!, b.Ln1G, d); applied++; } break;
+                    case "ln1.b": if (VecOk(b.Ln1B, vector)) { Array.Copy(vector!, b.Ln1B, d); applied++; } break;
+                    case "ln2.g": if (VecOk(b.Ln2G, vector)) { Array.Copy(vector!, b.Ln2G, d); applied++; } break;
+                    case "ln2.b": if (VecOk(b.Ln2B, vector)) { Array.Copy(vector!, b.Ln2B, d); applied++; } break;
+                }
+            }
+            if (applied > 0) _adam.Reset();
+        }
+        return applied;
+
+        static bool Ok(double[][] target, double[][]? source) =>
+            source is not null && source.Length == target.Length &&
+            source.All(r => r.Length == target[0].Length);
+        static bool VecOk(double[] target, double[]? source) =>
+            source is not null && source.Length == target.Length;
+        static void Copy(double[][] source, double[][] target)
+        {
+            for (int r = 0; r < target.Length; r++) Array.Copy(source[r], target[r], target[r].Length);
+        }
+    }
+
+    private static double NextGaussian(Random rng)
+    {
+        // Box-Muller — the padding noise for unseen vocabulary rows.
+        double u1 = 1.0 - rng.NextDouble();
+        double u2 = rng.NextDouble();
+        return Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Cos(2.0 * Math.PI * u2);
+    }
+
+    /// <summary>Text → token ids for the configured tokenizer (public for the
+    /// model lab's feature heads, which embed texts to build their inputs).</summary>
+    public int[] EncodeTextPublic(string text)
+    {
+        lock (_gate) return EncodeText(text ?? "");
+    }
+
+    /// <summary>One token's embedding row (null when the id is out of range) —
+    /// read access for feature heads that average embeddings.</summary>
+    public double[]? EmbeddingRow(int tokenId)
+    {
+        lock (_gate)
+            return tokenId >= 0 && tokenId < _wte.Length ? (double[])_wte[tokenId].Clone() : null;
+    }
+
+    /// <summary>
+    /// Builds a model FROM a serialized snapshot (used by the model lab's
+    /// checkpoints, which restore their own architecture): parses the DTO's
+    /// config, creates a fresh model with it, and restores the payload.
+    /// Returns null when the payload is not a valid model snapshot.
+    /// </summary>
+    public static TransformerLM? FromSnapshot(string json)
+    {
+        var config = ConfigFromSnapshot(json);
+        return config is null ? null : new TransformerLM(config);
+    }
+
+    private static TransformerConfig? ConfigFromSnapshot(string json)
+    {
+        try
+        {
+            var dto = JsonSerializer.Deserialize<LmDto>(json);
+            if (dto is null || dto.Vocab is null || dto.Wte is null) return null;
+            var cfg = new TransformerConfig
+            {
+                Dim = dto.Dim, Heads = dto.Heads, Layers = dto.Layers,
+                Loop = dto.Loop == 0 ? 1 : dto.Loop,
+                ContextLen = dto.ContextLen, FfnMult = dto.FfnMult,
+                Dropout = dto.Dropout, LearningRate = dto.LearningRate,
+                Seed = dto.Seed, MaxVocab = dto.MaxVocab,
+                Tokenizer = (ModelTokenizer)Math.Max(0, dto.Tokenizer),
+                ByteTokenizer = ByteTokenizerFromMerges(dto.ByteMerges),
+            };
+            return cfg;
         }
         catch (JsonException)
         {
@@ -1705,6 +1988,7 @@ public sealed class TransformerLM
                 TokensObserved = _tokensObserved,
                 EpochsTrained = _epochsTrained,
                 LastLoss = _lastLoss,
+                ByteWeights = _byteBias is null ? null : [.. _byteBias],
             };
             return JsonSerializer.Serialize(dto);
         }
@@ -1756,6 +2040,9 @@ public sealed class TransformerLM
                 _tokensObserved = dto.TokensObserved;
                 _epochsTrained = dto.EpochsTrained;
                 _lastLoss = dto.LastLoss;
+                _byteBias = dto.ByteWeights is { Length: > 0 } && dto.ByteWeights.Length == _vocab.Count
+                    ? dto.ByteWeights.ToArray()
+                    : null;
                 _adam.Reset();
             }
             return true;

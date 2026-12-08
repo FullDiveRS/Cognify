@@ -117,7 +117,7 @@ public class ExportTests : IDisposable
         Assert.True(mind.HasModule<Cognify.Reasoning.ReasoningModule>());
         Assert.True(mind.HasModule<Cognify.Emotions.EmotionModule>());
         Assert.True(mind.HasModule<Cognify.Perception.VisionModule>());
-        Assert.Equal(14 - 4 + 1, mind.Modules.Count); // capabilities minus removed + self-improvement (rides on learning)
+        Assert.Equal(19 - 4 + 1, mind.Modules.Count); // capabilities minus removed + self-improvement (rides on learning)
     }
 
     [Fact]

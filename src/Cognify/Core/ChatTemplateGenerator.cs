@@ -7,6 +7,7 @@ namespace Cognify.Core;
 /// <c>tokenizer.chat_template</c> was produced.</summary>
 public static class ChatTemplateMeta
 {
+    /// <summary>Generator identifier written into generated chat templates.</summary>
     public const string Generator = "cognify-builtin-jinja/1";
 }
 

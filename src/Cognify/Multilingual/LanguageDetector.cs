@@ -9,8 +9,34 @@ public enum Language
 {
     /// <summary>Unknown / undetectable.</summary>
     Unknown = 0,
-    English, Spanish, French, German, Portuguese, Italian, Dutch,
-    Chinese, Japanese, Korean, Russian, Ukrainian, Arabic, Hindi
+    /// <summary>English — en; detected via stopword profiling ("the", "is") and signature words ("hello").</summary>
+    English,
+    /// <summary>Spanish — es; detected via stopwords ("el", "la") and signature words ("gracias", "hola").</summary>
+    Spanish,
+    /// <summary>French — fr; detected via stopwords ("le", "les") and signature words ("bonjour", "merci").</summary>
+    French,
+    /// <summary>German — de; detected via stopwords ("der", "die", "das") and signature words ("hallo", "danke").</summary>
+    German,
+    /// <summary>Portuguese — pt; detected via stopwords ("o", "a") and signature words ("olá", "obrigado").</summary>
+    Portuguese,
+    /// <summary>Italian — it; detected via stopwords ("il", "lo") and signature words ("ciao", "grazie").</summary>
+    Italian,
+    /// <summary>Dutch — nl; detected via stopwords ("de", "het", "een") and signature words ("dankje", "bedankt").</summary>
+    Dutch,
+    /// <summary>Chinese — zh; identified outright by Han script (Han without Kana).</summary>
+    Chinese,
+    /// <summary>Japanese — ja; identified outright by Kana script.</summary>
+    Japanese,
+    /// <summary>Korean — ko; identified outright by Hangul script.</summary>
+    Korean,
+    /// <summary>Russian — ru; identified by Cyrillic script with Russian-only letters ы/э/ъ.</summary>
+    Russian,
+    /// <summary>Ukrainian — uk; identified by Cyrillic script with Ukrainian-only letters і/ї/є/ґ.</summary>
+    Ukrainian,
+    /// <summary>Arabic — ar; identified outright by Arabic script.</summary>
+    Arabic,
+    /// <summary>Hindi — hi; identified outright by Devanagari script.</summary>
+    Hindi
 }
 
 /// <summary>

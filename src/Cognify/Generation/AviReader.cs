@@ -6,6 +6,7 @@ namespace Cognify.Generation;
 /// <summary>A decoded AVI clip: its frames plus the timing they were written with.</summary>
 public sealed class AviVideo
 {
+    /// <summary>Bundles the decoded frames with the frame rate parsed from the stream headers.</summary>
     internal AviVideo(IReadOnlyList<PixelBuffer> frames, double framesPerSecond)
     {
         Frames = frames;
@@ -67,15 +68,32 @@ public static class AviReader
 
     // ------------------------------------------------------------------
 
+    /// <summary>Accumulates header fields and decoded frames while the RIFF tree is walked.</summary>
     private sealed class ParseState
     {
+        /// <summary>Frames decoded so far, in file order.</summary>
         public readonly List<PixelBuffer> Frames = new();
+        /// <summary>
+        /// Fields of the video stream's BITMAPINFOHEADER ('strf' chunk): frame size in pixels
+        /// (ImageHeight is the signed DIB height — positive means bottom-up rows), bit depth
+        /// (24 or 32) and the compression fourcc (0 = uncompressed DIB).
+        /// </summary>
         public int Width, ImageHeight, BitCount, Compression;
+        /// <summary>Stream timing from 'strh': frames per second = Rate / Scale; UsecPerFrame from 'avih' is the fallback.</summary>
         public int Scale, Rate, UsecPerFrame;
+        /// <summary>Index of the video ('vids') stream among all streams; -1 until one is seen.</summary>
         public int VideoStream = -1;
+        /// <summary>Index of the stream whose header is currently being parsed.</summary>
         public int StreamIndex = -1;
+        /// <summary>True once the video stream's 'strf' format chunk has been parsed.</summary>
         public bool FormatSeen;
 
+        /// <summary>
+        /// Consumes one metadata chunk: 'avih' (microseconds per frame), 'strh' (stream type
+        /// plus Rate/Scale timing) and 'strf' (the video stream's BITMAPINFOHEADER).
+        /// </summary>
+        /// <param name="id">Four-character chunk id.</param>
+        /// <param name="body">Chunk payload, without the 8-byte chunk header.</param>
         public void OnChunk(string id, byte[] body)
         {
             switch (id)
@@ -102,6 +120,10 @@ public static class AviReader
             }
         }
 
+        /// <summary>
+        /// Decodes one 'NNdb'/'NNdc' frame chunk into a <see cref="PixelBuffer"/>, rejecting
+        /// frames that appear before the format chunk or inside a compressed stream.
+        /// </summary>
         public void OnFrame(byte[] body)
         {
             if (!FormatSeen)
@@ -116,6 +138,14 @@ public static class AviReader
         }
     }
 
+    /// <summary>
+    /// Recursively walks RIFF/LIST containers within [start, end), handing chunks to
+    /// <paramref name="state"/>: 'NNdb'/'NNdc' chunks are frames, anything else goes to
+    /// OnChunk. Odd-sized chunks are padding-aligned; a truncated or corrupt tail ends
+    /// the walk, keeping everything decoded so far.
+    /// </summary>
+    /// <param name="start">Byte offset to begin at (12, just past the RIFF/AVI header).</param>
+    /// <param name="end">Byte offset one past the container's last byte.</param>
     private static void Walk(byte[] data, int start, int end, ParseState state)
     {
         int pos = start;
@@ -137,6 +167,12 @@ public static class AviReader
         }
     }
 
+    /// <summary>
+    /// Converts one uncompressed DIB frame to RGB: rows are padded to a 4-byte-aligned
+    /// stride, stored bottom-up when <paramref name="bottomUp"/> is set, and BGR(A) byte
+    /// order is swapped to RGB.
+    /// </summary>
+    /// <param name="bitCount">Source bit depth — 24 or 32 bits per pixel.</param>
     private static PixelBuffer DecodeDib(byte[] dib, int width, int height, int bitCount, bool bottomUp)
     {
         int bytesPerPixel = bitCount switch
@@ -164,10 +200,13 @@ public static class AviReader
         return frame;
     }
 
+    /// <summary>Renders a packed fourcc integer as its four ASCII characters (for error messages).</summary>
     private static string Fourcc(int value) =>
         Encoding.ASCII.GetString([(byte)value, (byte)(value >> 8), (byte)(value >> 16), (byte)(value >> 24)]);
 
+    /// <summary>Little-endian 32-bit integer at byte offset <paramref name="o"/>.</summary>
     private static int Int(byte[] b, int o) => b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24);
 
+    /// <summary>ASCII text of <paramref name="n"/> bytes at offset <paramref name="o"/> (chunk ids and fourccs).</summary>
     private static string Text(byte[] b, int o, int n) => Encoding.ASCII.GetString(b, o, n);
 }

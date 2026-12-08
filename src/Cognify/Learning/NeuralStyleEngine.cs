@@ -124,8 +124,11 @@ public sealed class NeuralStyleEngine
 
     private sealed class Dto
     {
+        /// <summary>Dimension of the hashed text-feature block.</summary>
         public int? FeatureDim { get; set; }
+        /// <summary>How many style slots the one-hot block has.</summary>
         public int? StyleCount { get; set; }
+        /// <summary>The serialized <see cref="MicroNet"/> payload.</summary>
         public string? Net { get; set; }
     }
 }
