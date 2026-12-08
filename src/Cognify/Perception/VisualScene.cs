@@ -6,6 +6,7 @@ namespace Cognify.Perception;
 /// </summary>
 public sealed class DetectedObject
 {
+    /// <summary>Creates a detection; out-of-range values are clamped to 0..1.</summary>
     public DetectedObject(string label, double confidence, double x, double y, double size)
     {
         Label = label;
@@ -30,6 +31,7 @@ public sealed class DetectedObject
     /// <summary>Relative apparent size (0..1).</summary>
     public double Size { get; }
 
+    /// <summary>Shows the label and confidence, e.g. "apple (91%)".</summary>
     public override string ToString() => $"{Label} ({Confidence:P0})";
 }
 

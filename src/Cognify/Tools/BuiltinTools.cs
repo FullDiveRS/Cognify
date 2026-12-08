@@ -103,6 +103,7 @@ public sealed class CalculatorTool : ITool
         private readonly string _input;
         private int _pos;
 
+        /// <summary>Normalizes the input (strips spaces and thousands separators, maps × and ÷).</summary>
         public Parser(string input)
         {
             _input = input.Replace(" ", string.Empty, StringComparison.Ordinal)
@@ -111,6 +112,7 @@ public sealed class CalculatorTool : ITool
                           .Replace("÷", "/", StringComparison.Ordinal);
         }
 
+        /// <summary>Parses an additive expression (terms joined by + or -).</summary>
         public double ParseExpression()
         {
             var left = ParseTerm();
@@ -175,6 +177,7 @@ public sealed class CalculatorTool : ITool
             return value;
         }
 
+        /// <summary>Throws a FormatException when anything but the end of the input remains.</summary>
         public void ExpectEnd()
         {
             if (_pos < _input.Length)

@@ -356,11 +356,68 @@ public sealed class MindBuilder
         return this;
     }
 
+    /// <summary>
+    /// Enables the agentic-coding module: the plan → draft → audit → revise →
+    /// verify loop for write/create/build code requests, with the trace in the response.
+    /// </summary>
+    public MindBuilder WithCodingAgent(Action<CodingAgentOptions>? configure = null, bool enabled = true)
+    {
+        _enabled["coding_agent"] = enabled;
+        configure?.Invoke(_config.CodingAgent);
+        return this;
+    }
+
+    /// <summary>
+    /// Enables the data-analytics module: CSV/TSV statistics, correlations,
+    /// regression, outliers and document summaries for analyze/summarize requests.
+    /// </summary>
+    public MindBuilder WithDataAnalytics(Action<DataAnalyticsOptions>? configure = null, bool enabled = true)
+    {
+        _enabled["data_analytics"] = enabled;
+        configure?.Invoke(_config.DataAnalytics);
+        return this;
+    }
+
+    /// <summary>
+    /// Enables the music module: composed pieces (mood, key, tempo) rendered
+    /// as WAV audio plus a standard MIDI file for compose/song requests.
+    /// </summary>
+    public MindBuilder WithMusic(Action<MusicOptions>? configure = null, bool enabled = true)
+    {
+        _enabled["music"] = enabled;
+        configure?.Invoke(_config.Music);
+        return this;
+    }
+
+    /// <summary>
+    /// Enables the DEFENSIVE security module: code audits with severity +
+    /// fix per finding, password strength scoring, log anomaly screening.
+    /// </summary>
+    public MindBuilder WithSecurity(Action<SecurityOptions>? configure = null, bool enabled = true)
+    {
+        _enabled["security"] = enabled;
+        configure?.Invoke(_config.Security);
+        return this;
+    }
+
+    /// <summary>
+    /// Enables the translation/transcription module: offline phrasebook
+    /// translation (es/fr/de/zh) and small-vocabulary speech command recognition.
+    /// Assign <c>t.Recognizer = mySpeechRecognizer</c> for audio recognition.
+    /// </summary>
+    public MindBuilder WithTranslation(Action<TranslationOptions>? configure = null, bool enabled = true)
+    {
+        _enabled["translation"] = enabled;
+        configure?.Invoke(_config.Translation);
+        return this;
+    }
+
     /// <summary>Enables every core module with default options.</summary>
     public MindBuilder WithAllModules()
     {
         foreach (var key in new[] { "reasoning", "thinking", "learning", "emotions", "memory", "goals", "personality",
-                                    "vision", "audio", "embeddings", "multilingual", "tools", "code", "generation" })
+                                    "vision", "audio", "embeddings", "multilingual", "tools", "code", "generation",
+                                    "coding_agent", "data_analytics", "music", "security", "translation" })
             _enabled[key] = true;
         return this;
     }
@@ -371,7 +428,8 @@ public sealed class MindBuilder
     public static IReadOnlyCollection<string> KnownCapabilities { get; } = new[]
     {
         "reasoning", "thinking", "learning", "emotions", "memory", "goals", "personality",
-        "vision", "audio", "embeddings", "multilingual", "tools", "code", "generation"
+        "vision", "audio", "embeddings", "multilingual", "tools", "code", "generation",
+        "coding_agent", "data_analytics", "music", "security", "translation"
     };
 
     /// <summary>
@@ -493,6 +551,16 @@ public sealed class MindBuilder
             modules.Add(new Cognify.Code.CodeModule(_config.Code));
         if (_enabled.GetValueOrDefault("generation"))
             modules.Add(new Cognify.Generation.MediaGenerationModule(_config.Generation));
+        if (_enabled.GetValueOrDefault("coding_agent"))
+            modules.Add(new Cognify.CodingAgent.CodingAgentModule());
+        if (_enabled.GetValueOrDefault("data_analytics"))
+            modules.Add(new Cognify.DataAnalytics.DataAnalyticsModule());
+        if (_enabled.GetValueOrDefault("music"))
+            modules.Add(new Cognify.Music.MusicModule());
+        if (_enabled.GetValueOrDefault("security"))
+            modules.Add(new Cognify.Security.SecurityModule());
+        if (_enabled.GetValueOrDefault("translation"))
+            modules.Add(new Cognify.Translation.TranslationModule());
 
         modules.AddRange(_custom);
 
@@ -565,7 +633,9 @@ public sealed class MindBuilder
                 "reasoning" or "thinking" or "learning" or "emotions" or
                 "memory" or "goals" or "personality" or
                 "vision" or "audio" or "embeddings" or "multilingual" or
-                "tools" or "code" or "generation" => true,
+                "tools" or "code" or "generation" or
+                "coding_agent" or "data_analytics" or "music" or
+                "security" or "translation" => true,
                 _ => throw new MindConfigurationException($"Unknown capability '{key}'.")
             };
         }

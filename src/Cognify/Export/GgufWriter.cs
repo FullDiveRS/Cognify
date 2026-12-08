@@ -44,8 +44,32 @@ public static class GgmlType
 /// </summary>
 public enum GgufValueType : uint
 {
-    UInt8 = 0, Int8 = 1, UInt16 = 2, Int16 = 3, UInt32 = 4, Int32 = 5,
-    Float32 = 6, Bool = 7, String = 8, Array = 9, UInt64 = 10, Int64 = 11, Float64 = 12
+    /// <summary>8-bit unsigned integer value.</summary>
+    UInt8 = 0,
+    /// <summary>8-bit signed integer value.</summary>
+    Int8 = 1,
+    /// <summary>16-bit unsigned integer value.</summary>
+    UInt16 = 2,
+    /// <summary>16-bit signed integer value.</summary>
+    Int16 = 3,
+    /// <summary>32-bit unsigned integer value.</summary>
+    UInt32 = 4,
+    /// <summary>32-bit signed integer value.</summary>
+    Int32 = 5,
+    /// <summary>32-bit IEEE float value.</summary>
+    Float32 = 6,
+    /// <summary>Boolean value (stored as one byte).</summary>
+    Bool = 7,
+    /// <summary>UTF-8 string value.</summary>
+    String = 8,
+    /// <summary>Array of values of one element type.</summary>
+    Array = 9,
+    /// <summary>64-bit unsigned integer value.</summary>
+    UInt64 = 10,
+    /// <summary>64-bit signed integer tensor/metadata value.</summary>
+    Int64 = 11,
+    /// <summary>64-bit IEEE float value.</summary>
+    Float64 = 12
 }
 
 /// <summary>

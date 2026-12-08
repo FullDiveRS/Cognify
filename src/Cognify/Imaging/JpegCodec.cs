@@ -36,6 +36,7 @@ public static class JpegCodec
     /// <summary>C(u)/2 · cos((2x+1)uπ/16): the IDCT kernel, shared by both passes.</summary>
     private static readonly double[,] Kernel = BuildKernel();
 
+    /// <summary>Builds the shared DCT kernel: C(u)/2 · cos((2x+1)uπ/16), with C(0) scaled by 1/√2.</summary>
     private static double[,] BuildKernel()
     {
         var k = new double[8, 8];
@@ -100,8 +101,14 @@ public static class JpegCodec
         private readonly int[] _valPtr = new int[17];
         private readonly byte[] _values;
 
+        /// <summary>Sets the symbol values shared by every code-length range.</summary>
         private Huffman(byte[] values) => _values = values;
 
+        /// <summary>
+        /// Builds the decode ranges from a DHT segment: <paramref name="counts"/> holds the
+        /// number of codes of each length 1..16 and <paramref name="values"/> the symbols in
+        /// canonical order. Throws when the counts overflow a code length or the symbol list.
+        /// </summary>
         public static Huffman Build(ReadOnlySpan<byte> counts, byte[] values)
         {
             var table = new Huffman(values);
@@ -121,6 +128,10 @@ public static class JpegCodec
             return table;
         }
 
+        /// <summary>
+        /// Decodes one symbol, extending the code one bit at a time until it falls inside a
+        /// length's min/max range (16 bits maximum); throws on undecodable or out-of-range codes.
+        /// </summary>
         public int Decode(BitReader bits)
         {
             int code = bits.ReadBit(), length = 1;
@@ -146,12 +157,14 @@ public static class JpegCodec
         /// <summary>Bits were requested after the entropy data ran out (the stream is truncated).</summary>
         public bool Truncated { get; private set; }
 
+        /// <summary>Starts reading MSB-first at byte offset <paramref name="position"/> in the entropy-coded segment.</summary>
         public BitReader(byte[] data, int position)
         {
             _data = data;
             _position = position;
         }
 
+        /// <summary>Returns the next bit, MSB of each byte first; past the end of the data it returns 0 and flags <see cref="Truncated"/>.</summary>
         public int ReadBit()
         {
             if (_count == 0) Fill();
@@ -165,6 +178,7 @@ public static class JpegCodec
             return (int)((_buffer >> _count) & 1);
         }
 
+        /// <summary>Reads <paramref name="n"/> bits MSB-first as an unsigned integer (the JPEG "Receive" operation).</summary>
         public int Receive(int n)
         {
             int value = 0;
@@ -172,6 +186,7 @@ public static class JpegCodec
             return value;
         }
 
+        /// <summary>Refills the 32-bit bit buffer from the stream, unstuffing FF00 and stopping at markers.</summary>
         private void Fill()
         {
             while (_count <= 24)
@@ -220,19 +235,30 @@ public static class JpegCodec
     // Decoder
     // ==================================================================
 
+    /// <summary>One color component (channel) of the frame, kept at its own subsampled resolution.</summary>
     private sealed class Component
     {
+        /// <summary>Component identifier from the SOF/SOS segments (1 = Y, 2 = Cb, 3 = Cr).</summary>
         public int Id;
+        /// <summary>Horizontal and vertical sampling factors (1..4), relative to the largest component.</summary>
         public int H = 1, V = 1;
+        /// <summary>Index of this component's quantization table among the decoder's four DQT slots.</summary>
         public int QuantId;
+        /// <summary>DC and AC Huffman table selectors assigned by the scan header (0..3).</summary>
         public int DcTable, AcTable;
+        /// <summary>Size of the coefficient block grid allocated for this component (whole MCUs when interleaved).</summary>
         public int BlocksX, BlocksY;
+        /// <summary>Decoded, still quantized coefficients — 64 per block in natural (row-major) order.</summary>
         public short[] Coefs = Array.Empty<short>();
+        /// <summary>Spatial samples of the component plane, filled by the IDCT pass after all scans.</summary>
         public byte[] Plane = Array.Empty<byte>();
+        /// <summary>Width of the component's sample plane in pixels (already scaled by its sampling factor).</summary>
         public int PlaneWidth;
+        /// <summary>DC predictor carried from block to block; reset at every restart interval and scan.</summary>
         public int Pred;
     }
 
+    /// <summary>Marker-level parser and entropy decoder for one JPEG stream.</summary>
     private sealed class Decoder
     {
         private const int SOI = 0xD8, EOI = 0xD9, SOF0 = 0xC0, SOF1 = 0xC1, SOF2 = 0xC2, DHT = 0xC4, DQT = 0xDB, DRI = 0xDD, SOS = 0xDA, APP1 = 0xE1, APP14 = 0xEE;
@@ -257,12 +283,19 @@ public static class JpegCodec
         private int _eobRun;
         private BitReader _bits = null!;
 
+        /// <summary>Checks the SOI signature and keeps the stream for decoding.</summary>
         public Decoder(byte[] data)
         {
             if (!LooksLikeJpeg(data)) throw new ImageDecodeException("not a JPEG stream");
             _data = data;
         }
 
+        /// <summary>
+        /// Walks the marker segments (SOF, DQT, DHT, DRI, EXIF, Adobe, SOS), decodes every
+        /// scan, then dequantizes, inverse-transforms and color-converts into an RGB
+        /// <see cref="PixelBuffer"/>. Throws <see cref="ImageDecodeException"/> on unsupported
+        /// or corrupt streams.
+        /// </summary>
         public PixelBuffer Decode()
         {
             _position = 2;
@@ -335,8 +368,16 @@ public static class JpegCodec
             return marker;
         }
 
+        /// <summary>Reads the big-endian 16-bit value at the cursor (segment lengths and header fields).</summary>
         private int ReadU16() => (_data[_position] << 8) | _data[_position + 1];
 
+        /// <summary>
+        /// Parses an SOF0/1/2 segment: 8-bit precision only, gray (1) or YCbCr (3) components,
+        /// sampling factors 1..4 and a 100-megapixel size limit. Sizes each component's block
+        /// grid so every block of an interleaved scan has a home.
+        /// </summary>
+        /// <param name="length">Segment payload length in bytes, excluding the two length bytes.</param>
+        /// <param name="progressive">True for SOF2 (progressive DCT), false for baseline SOF0/SOF1.</param>
         private void ParseFrame(int length, bool progressive)
         {
             if (_components.Count > 0) throw new ImageDecodeException("JPEG with several frames is not supported");
@@ -386,6 +427,11 @@ public static class JpegCodec
             }
         }
 
+        /// <summary>
+        /// Parses a DHT segment — for each table a class/id byte, 16 per-length counts and
+        /// the symbol values — into the decoder's DC or AC slots (ids 0..3).
+        /// </summary>
+        /// <param name="length">Segment payload length in bytes, excluding the two length bytes.</param>
         private void ParseHuffmanTables(int length)
         {
             int end = _position + length;
@@ -408,6 +454,11 @@ public static class JpegCodec
             }
         }
 
+        /// <summary>
+        /// Parses a DQT segment into the four quantization-table slots: 8- or 16-bit entries
+        /// in zigzag order, with zero entries clamped to 1 so division never fails.
+        /// </summary>
+        /// <param name="length">Segment payload length in bytes, excluding the two length bytes.</param>
         private void ParseQuantTables(int length)
         {
             int end = _position + length;
@@ -431,6 +482,11 @@ public static class JpegCodec
             }
         }
 
+        /// <summary>
+        /// Looks for tag 0x0112 (orientation, values 1..8) in an APP1 EXIF/TIFF block and
+        /// records it so Colorize can rotate the output; non-EXIF APP1 segments are ignored.
+        /// </summary>
+        /// <param name="length">Segment payload length in bytes, excluding the two length bytes.</param>
         private void ParseExif(int length)
         {
             const int exifHeader = 6;
@@ -460,6 +516,12 @@ public static class JpegCodec
             }
         }
 
+        /// <summary>
+        /// Parses SOS: maps each scan component to its DC/AC tables and reads the spectral
+        /// selection (Ss..Se) and successive-approximation bits (Ah/Al) that define a
+        /// progressive scan, then starts the bit reader at the entropy-coded data.
+        /// </summary>
+        /// <param name="length">Segment payload length in bytes, excluding the two length bytes.</param>
         private void ParseScan(int length)
         {
             if (_components.Count == 0) throw new ImageDecodeException("JPEG scan before frame header");
@@ -493,6 +555,11 @@ public static class JpegCodec
             foreach (var component in _components) component.Pred = 0;
         }
 
+        /// <summary>
+        /// Huffman-decodes a whole scan into the components' coefficient blocks — block by
+        /// block for single-component scans, MCU by MCU when interleaved — honoring restart
+        /// intervals. Throws if the entropy data ends before the last block.
+        /// </summary>
         private void DecodeScan()
         {
             foreach (var component in _scanComponents)
@@ -532,8 +599,10 @@ public static class JpegCodec
             _scanSeen = true;
         }
 
+        /// <summary>True when block/MCU <paramref name="index"/> lands on a restart interval boundary (DRI defined and nonzero).</summary>
         private bool DueForRestart(int index) => _restartInterval > 0 && index > 0 && index % _restartInterval == 0;
 
+        /// <summary>Clears the bit buffer at a restart marker and resets the DC predictors and EOB run.</summary>
         private void Restart()
         {
             _bits.Reset();
@@ -541,6 +610,13 @@ public static class JpegCodec
             foreach (var component in _components) component.Pred = 0;
         }
 
+        /// <summary>
+        /// Decodes one 8x8 block of a component: the DC term (or progressive DC refinement)
+        /// when the scan covers Ss = 0, then first-order or successive AC refinement for
+        /// the selected spectral range.
+        /// </summary>
+        /// <param name="blockX">Block column within the component's block grid.</param>
+        /// <param name="blockY">Block row within the component's block grid.</param>
         private void DecodeBlock(Component component, int blockX, int blockY)
         {
             var block = new Span<short>(component.Coefs, (blockY * component.BlocksX + blockX) * 64, 64);
@@ -565,6 +641,11 @@ public static class JpegCodec
             else DecodeAcRefine(component, block);
         }
 
+        /// <summary>
+        /// Baseline / progressive first AC pass: run-length and magnitude pairs from the AC
+        /// table place coefficients into the block, with ZRL (sixteen zeros) and EOB-run
+        /// handling; placed values are shifted left by Al for successive approximation.
+        /// </summary>
         private void DecodeAcFirst(Component component, Span<short> block)
         {
             if (_eobRun > 0)
@@ -596,6 +677,11 @@ public static class JpegCodec
             }
         }
 
+        /// <summary>
+        /// Progressive AC refinement pass: correction bits sharpen already-nonzero
+        /// coefficients and may promote still-zero ones by ±2^Al; EOB runs skip whole
+        /// coefficient ranges without per-symbol codes.
+        /// </summary>
         private void DecodeAcRefine(Component component, Span<short> block)
         {
             int p1 = 1 << _successiveLow, m1 = -1 << _successiveLow;
@@ -836,6 +922,7 @@ public static class JpegCodec
     // Encoder (baseline, 4:2:0)
     // ==================================================================
 
+    /// <summary>Baseline JPEG encoder: 4:2:0 chroma subsampling, standard Huffman tables and JFIF framing.</summary>
     private sealed class Encoder
     {
         private const int DcLuma = 0, AcLuma = 0, DcChroma = 1, AcChroma = 1;
@@ -906,12 +993,17 @@ public static class JpegCodec
         private readonly HuffmanCodes _dcChroma = new(DcChromaBits, DcChromaValues);
         private readonly HuffmanCodes _acChroma = new(AcChromaBits, AcChromaValues);
 
+        /// <summary>Saves the image and clamps the requested quality to 1..100.</summary>
         public Encoder(PixelBuffer image, int quality)
         {
             _image = image;
             _quality = Math.Clamp(quality, 1, 100);
         }
 
+        /// <summary>
+        /// Scales a base quantization table by the quality setting (the libjpeg formula:
+        /// steep below 50, linear above), clamping every entry to 1..255.
+        /// </summary>
         private int[] ScaleQuant(int[] table)
         {
             int scale = _quality < 50 ? 5000 / _quality : 200 - _quality * 2;
@@ -921,6 +1013,11 @@ public static class JpegCodec
             return result;
         }
 
+        /// <summary>
+        /// Converts RGB to 4:2:0 YCbCr planes (2x2-averaged chroma, edge-replicated padding),
+        /// writes the SOI/JFIF/DQT/SOF/DHT/SOS segments, DCT-encodes every MCU with DC
+        /// prediction, and appends EOI.
+        /// </summary>
         public byte[] Encode()
         {
             int width = _image.Width, height = _image.Height;
@@ -1008,6 +1105,8 @@ public static class JpegCodec
             return output.ToArray();
         }
 
+        /// <summary>Copies the 8x8 sample block starting at plane offset <paramref name="offset"/> into <paramref name="samples"/>.</summary>
+        /// <param name="stride">Plane row stride in samples.</param>
         private static void Load(double[] plane, int offset, int stride, Span<double> samples)
         {
             for (int y = 0; y < 8; y++)
@@ -1015,6 +1114,12 @@ public static class JpegCodec
                     samples[y * 8 + x] = plane[offset + y * stride + x];
         }
 
+        /// <summary>
+        /// Forward-DCTs one 8x8 block, quantizes against <paramref name="quant"/>, and emits
+        /// the DC difference and AC run-length symbols on <paramref name="bits"/>.
+        /// </summary>
+        /// <param name="previousDc">Quantized DC term of the previous block in the same component (DC prediction).</param>
+        /// <returns>The block's quantized DC term, for the next block's prediction.</returns>
         private static int EncodeBlock(BitWriter bits, Span<double> samples, Span<double> coefficients, Span<int> quantized,
             int[] quant, int previousDc, HuffmanCodes dc, HuffmanCodes ac)
         {
@@ -1062,6 +1167,7 @@ public static class JpegCodec
             return size;
         }
 
+        /// <summary>Writes the APP0 JFIF header: version 1.01, no density units, square pixel aspect.</summary>
         private static void WriteApp0(List<byte> output)
         {
             output.AddRange(new byte[]
@@ -1071,6 +1177,7 @@ public static class JpegCodec
             });
         }
 
+        /// <summary>Writes the DQT segment: luma table 0 and chroma table 1, 8-bit entries in zigzag order.</summary>
         private static void WriteDqt(List<byte> output, int[] lumaQuant, int[] chromaQuant)
         {
             output.AddRange(new byte[] { 0xFF, 0xDB, 0x00, 0x84, 0x00 });
@@ -1079,6 +1186,7 @@ public static class JpegCodec
             for (int i = 0; i < 64; i++) output.Add((byte)chromaQuant[Zigzag[i]]);
         }
 
+        /// <summary>Writes the SOF0 frame header: 8-bit precision, 3 components, luma sampled 2x2 (4:2:0).</summary>
         private static void WriteSof(List<byte> output, int width, int height)
         {
             output.AddRange(new byte[]
@@ -1091,6 +1199,8 @@ public static class JpegCodec
             });
         }
 
+        /// <summary>Writes one DHT segment from its 16 per-length counts and symbol values.</summary>
+        /// <param name="info">Class/id byte, e.g. 0x00 DC-luma, 0x10 AC-luma, 0x01 DC-chroma, 0x11 AC-chroma.</param>
         private static void WriteDht(List<byte> output, int info, byte[] bits, byte[] values)
         {
             output.AddRange(new byte[] { 0xFF, 0xC4, (byte)((19 + values.Length) >> 8), (byte)(19 + values.Length), (byte)info });
@@ -1104,6 +1214,7 @@ public static class JpegCodec
             private readonly int[] _codes = new int[256];
             private readonly byte[] _lengths = new byte[256];
 
+            /// <summary>Builds the canonical code table from the standard-table counts and symbol values.</summary>
             public HuffmanCodes(byte[] bits, byte[] values)
             {
                 int code = 0, k = 0;
@@ -1119,7 +1230,9 @@ public static class JpegCodec
                 }
             }
 
+            /// <summary>Huffman code word for a symbol.</summary>
             public int Code(int symbol) => _codes[symbol];
+            /// <summary>Bit length of that symbol's code word.</summary>
             public int Length(int symbol) => _lengths[symbol];
         }
 
@@ -1130,8 +1243,10 @@ public static class JpegCodec
             private uint _buffer;
             private int _count;
 
+            /// <summary>Appends to the caller's byte list; 0xFF bytes are byte-stuffed as they are emitted.</summary>
             public BitWriter(List<byte> output) => _output = output;
 
+            /// <summary>Appends the low <paramref name="length"/> bits of <paramref name="value"/>, MSB first.</summary>
             public void Write(int value, int length)
             {
                 _buffer = (_buffer << length) | (uint)(value & ((1 << length) - 1));
@@ -1145,6 +1260,7 @@ public static class JpegCodec
                 }
             }
 
+            /// <summary>Pads the final partial byte with 1-bits so trailing data cannot be misread as a marker.</summary>
             public void Flush()
             {
                 if (_count > 0) Write(0x7F, 8 - _count); // pad with ones

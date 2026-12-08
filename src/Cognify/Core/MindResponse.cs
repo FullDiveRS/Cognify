@@ -12,6 +12,11 @@ namespace Cognify.Core;
 /// </summary>
 public sealed class ResponseDraft
 {
+    /// <summary>Creates a draft response from a module's output.</summary>
+    /// <param name="content">The response text.</param>
+    /// <param name="confidence">Confidence in the response (0..1); clamped to the valid range.</param>
+    /// <param name="styleId">Identifier of the response style that produced this draft (used by learning).</param>
+    /// <param name="styleName">Human-readable style name.</param>
     public ResponseDraft(string content, double confidence, int styleId, string styleName)
     {
         Content = content;

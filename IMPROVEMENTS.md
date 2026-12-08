@@ -128,3 +128,76 @@ spoofed-Chrome requests from datacenter IPs but serve a descriptive bot agent.
 - `config.json` records the mode under `export_options.tokenizer`.
 
 17 new tests in `ByteTokenizerTests`; the export, deep-learning, hybrid, persistence and learning suites were re-run (112 tests) with no regressions.
+
+## Round 4: the model workshop (train, translate, byte-edit weights) and five capability packs
+
+### Weight import/export/translation (`Learning/WeightIO.cs`)
+- **Readers**: `SafetensorsReader` (F64/F32/F16/BF16/I64/I32/I16/I8/U8/BOOL; BF16 widens to F32), `NumpyIo` (.npy v1/v2 headers, C and Fortran order; .npz zip archives; writes float32 .npy/.npz), `GgufWeights` (byte-based GGUF with F32/F16 and block-dequantized Q8_0). The path-based `Cognify.Export.GgufReader` stays as-is for export diagnostics; this is the byte-level complement.
+- **`WeightStore`** — the byte-addressable weight container: every tensor lives in one little-endian float32 buffer, editable **per weight** (`Set` assigns, `AddWeight` nudges) or **per BYTE** (`SetByte`/`GetByte` patch one raw byte — bytes 0-3 of weight *i* are `4i..4i+3`). Serializes to the compact `.cogw` binary (`ToBytes`/`FromBytes`).
+- **`ByteWeightTable`** — one modifiable weight per byte (0-255): `Assign`/`Add`/`Get`/`Scale`, JSON round-trip.
+- **`ExternalWeightTranslator.Translate`** — translates external checkpoint tensors into a live `TransformerLM`: GPT-2 AND Llama-style name aliases, orientation fixes (GPT-2 Conv1D `[in,out]` transposed), the fused QKV split into wq/wk/wv, vocabulary reconciliation (checkpoint rows padded with small noise or truncated to the model's vocabulary), everything else skipped and reported. `TransformerLM.ApplyTensors` does the shape-checked write (and resets Adam).
+- **`WeightBridge`** — snapshots a model into a `WeightStore` (`ModelToWeightStore`), writes single-weight or single-byte edits back (`ApplyWeightStore`).
+
+### The model workshop (`Learning/ModelLab.cs`)
+- **`ModelLab.Train`** — feeds texts to an existing model and runs full training passes; **`FineTune`** continues a trained model at a reduced learning rate (optimizer reset, early stopping after 2 stagnant epochs) so new material blends in instead of overwriting.
+- **`AttachFeature` / `PredictFeature`** — trains a `FeatureHead` (softmax regression) on the model's OWN embeddings: a new capability grafted onto the trained model WITHOUT touching its base weights.
+- **`Checkpoint` / `Restore`** — one JSON file with the serialized model, all feature heads and the byte weights; a checkpoint restores its own architecture (a fresh model is built from the snapshot's config when the lab's current one doesn't match).
+- **`TransformerLM.SetByteWeights` / `ByteWeights`** — the per-byte inference bias: a byte table flattened to the vocabulary biases single bytes at prediction/generation time without touching trained weights; persisted in snapshots (`LmDto.ByteWeights`).
+- **`TransformerLM.EncodeTextPublic` / `EmbeddingRow` / `FromSnapshot`** — public read access for feature heads and checkpoint-driven model construction.
+
+### Five capability packs
+| Module | Namespace | What it does |
+|---|---|---|
+| Agentic coding | `Cognify.CodingAgent` | PLAN → DRAFT → AUDIT → REVISE → VERIFY: scaffolds functions/classes/scripts, audits with static checks (bracket balance, shadowed builtins, debug prints, TODOs, docstrings, long lines), applies the safe repairs, exposes the trace in the response |
+| Data analytics & research | `Cognify.DataAnalytics` | RFC-4180-ish CSV/TSV parsing with delimiter sniffing, per-column stats, Pearson correlations, least-squares regression with r², z-score outliers, frequency-keyed document summaries |
+| Music generation | `Cognify.Music` | Mood → chord progression (5 moods), intro/verse/chorus/outro structure, melody walking chord tones, bass + arpeggio voices — rendered to 16-bit WAV through its own synth voices AND a Type-1 Standard MIDI File; deterministic per seed |
+| Cyber security (defensive) | `Cognify.Security` | 11 defensive audit rules (SQLi concatenation, eval/exec, shell=True, os.system, untrusted pickle/yaml.load, hardcoded credentials, weak hashing, disabled TLS, XSS sinks, non-crypto token RNG) each with severity + concrete fix; leetspeak-aware password strength; log screening for brute-force bursts and repeated errors |
+| Real-time translation & transcription | `Cognify.Translation` | Offline phrasebook + word-dictionary translation (EN ↔ ES/FR/DE/ZH, phrase-first with coverage report), an incremental `StreamTranslator`; small-vocabulary speech-command recognition — frame features (energy, ZCR, 8 Goertzel tone bins), energy VAD segmentation, band-constrained DTW against enrolled templates |
+
+### Builder surface
+- `MindBuilder.WithCodingAgent / WithDataAnalytics / WithMusic / WithSecurity / WithTranslation` (+ option records in `MindConfig`), all five in `WithAllModules`, `KnownCapabilities` and validation.
+- The deliverable-producing packs respond through the standard `ResponseDraft` path; details ride in `context.Bag`.
+
+### Python twin parity — status correction (2026-12-08)
+An earlier session reports porting the workshop and the five packs to CognifyPy (commit `ed61f08`: `cognify.learning.weight_io`, `cognify.learning.model_lab`, the transformer byte-bias hook, the five capability modules, builder wiring and ~70 tests). **That state is not in the delivered artifacts**: neither the repository HEAD (`528db57`) nor the shipped `cognify-py-parity.zip` contains `weight_io.py` / `model_lab.py` or the pack modules — the port was lost with a working copy before it was ever re-zipped or re-pushed. The honest current parity map lives in `docs/DOCUMENTATION.md` §12 (workshop and the coding-agent / data-analytics / security packs: C#-only; music and translation: partial). Re-porting the workshop + packs to CognifyPy is queued as its own round.
+
+29 C# tests: `WeightIOTests` (containers, byte editing, translation, bridge, workshop) + `CapabilityPackTests` (packs, DTW transcription, builder wiring).
+
+## Round 5: IntelliSense-ready API documentation + the transformer defaults parity fix
+
+### Every public member now explains itself
+- **~240 XML doc blocks added across 22 files** until the *entire* public and protected surface of `src/Cognify` is documented: classes, interfaces, enums and their members, methods, properties, fields, events, delegates, constructors. Hovering anything in Visual Studio / Rider / VS Code now shows a real summary; parameters carry `<param>` notes with units, ranges and defaults, methods carry `<returns>` where the contract isn't obvious.
+- **Enforced by the compiler**: `GenerateDocumentationFile` was already on, but `CS1591` ("missing XML comment") was suppressed — missing summaries could sneak in silently. The suppression is gone; a public member without a summary now fails a warning-clean build. The generated `Cognify.xml` (~650 KB of IntelliSense data) ships next to the DLL.
+- Heaviest fills: `TransformerLM` (76 — the training DTOs and caches), `MindSnapshot` (31 — every persisted field), `ChatJinja` (30 — the template engine internals), `JpegCodec` (34 — Huffman/DCT/segment parsing), `DeepNet` (23), plus the event-args and exception constructors, the `Language` and `GgufValueType` enum members and everything else the compiler flagged.
+
+### Transformer defaults: back in lockstep with CognifyPy (and ~50× faster lazy training)
+- The C# `TransformerConfig` had drifted from the Python `TransformerConfig`: dim 32 vs 16, heads 4 vs 2, layers 2 vs 1, context 16 vs 12, FFN multiplier 4 vs 2, max windows per epoch 512 vs 96, and the lazy auto-train fired every 600 tokens × 6 epochs vs Python's 800 × 3. Every one of those numbers also lands in training reports and parameter counts, so the two engines were NOT reporting the same thing for identically-built minds.
+- The divergence was also a live performance bug: a default-built mind's auto-train pass grew to 25-45 seconds as the observation buffer filled, so `TrainFile` on the 1,127-line `words-and-meanings` corpus effectively hung (the full-suite regression stalled on `TrainingTests.Words_And_Meanings_Corpus_Trains_All_Lines_As_Facts` for 400+ seconds and never finished).
+- Defaults now match the Python engine exactly (dim 16, heads 2, layers 1, loop 1, context 12, FFN ×2, batch 16, max windows/epoch 96, auto-train 800 tokens / 3 epochs): the corpus trains in ~26 seconds, every line lands as knowledge (facts = 1,127, sayings = 0 — parity with CognifyPy), and the full 784-test suite runs green in 42 seconds wall clock. CognifyPy's `TransformerConfig` docstring updated to say the C# mirror ships the same numbers.
+
+## Round 6: deep documentation (docs/DOCUMENTATION.md ~786 → 1,004 lines)
+
+The shared reference (`docs/DOCUMENTATION.md`, byte-identical in both repos) was extended from source — every API name, default and file format below verified against the code:
+
+- **Five capability-pack sections** (§5.21–5.25): the coding agent's five-stage pipeline with its audit checks and the honest VERIFY status, data analytics (delimiter sniffing, stats/correlations/regression/outliers), music (five moods, sections, WAV + Type-1 MIDI, per-seed determinism), security (all 11 rule ids listed, password strength, log screening, scoring), translation (phrasebook + coverage, StreamTranslator, DTW speech commands with enrollment). Each section states the Python twin's status explicitly.
+- **Web exploration** (§5.18): `ExploreSite` / `ExploreWeb` / search-into-results, `WebExplorationOptions` fluent knobs and clamps, the unified `IWebPageFetcher` stack and the honest bot-UA fallback.
+- **Imaging codec table** (§5.13): PNG (all bit depths, Adam7, adaptive filtering), JPEG baseline+progressive read AND export, BMP, GIF, PNM — both twins.
+- **Code tooling** (§5.19): TypeScript, compilable C# endpoint scaffold, keyword-safe identifiers, five SQL dialects with per-dialect date/limit/quote rules, the string-aware analyzer and fence parsing.
+- **Byte-level tokenization** (§6.5): the fixed 4+256+merges token space, the BPE trainer, `ByteMapper`, snapshot travel, tokenizer files — both twins.
+- **Model workshop** (§6.6): `ModelLab` Train/FineTune/Evaluate, feature heads, byte weights, the `cognify-model-lab` checkpoint format (C#-only, stated).
+- **Weight I/O** (§8): safetensors/NumPy/GGUF readers with dtype coverage, the `.cogw` container, `ByteWeightTable`, GPT-2/Llama checkpoint translation with the TranslateReport contract, HF ByteLevel tokenizer export.
+- **Corrections**: `TransformerConfig` defaults paragraph updated to the round-5 lockstep values (dim 16 / heads 2 / layers 1 / context 12 / FFN ×2 / windows 96 / auto-train 800×3 — the doc still described the pre-fix 32/4/2 defaults); sample report lines marked as examples with the real 2,592-parameter count for a 96-word default model; test counts updated (C# 784 across 51 files, Python 727 across 37 files); project tree gained the five pack directories + `Imaging/`; the round-4 "Python twin parity" claim corrected (see above); §12 now carries the full parity matrix.
+- **CognifyPy**: `cognify/__init__.py` version bumped `1.1.0` → `1.2.0` (pyproject already said 1.2.0) and the `TransformerConfig` docstring now states the C# mirror ships the same default numbers (the round-5 docstring edit had also been lost with the working copy).
+
+## Round 7: per-feature guides (docs/guides/ — 33 guides + index)
+
+One guide per feature, written from a fresh file:line-verified source sweep (three parallel code-mapping passes covering the mind kernel/cognition, perception/tools, and learning/export), with every signature, default and threshold taken from code — not from memory:
+
+- **The mind**: 01 Mind & the cognitive cycle (stage order, first-module-wins contract, all nine events), 02 MindBuilder & configuration (every `With*` method, effort ladders 50/100/200/300/400, ceiling clamps, lenient mode).
+- **Cognition**: 03 reasoning (fact grammar, verb map, forward chaining, induction, taught arithmetic incl. the wrong-answer rejection rule), 04 thinking (eight styles, deliberation scoring weights, impulse gate, automatic-level chooser), 05 memory (decay/consolidation/flashbulb rules, recall scoring, associative spread), 06 emotions (all 37, appraisal dimensions, mood inertia), 07 goals (drive growth multipliers, urgency formula, tag→action planner), 08 personality & gender (trait modulation formulas, pronoun validation).
+- **Learning & models**: 09 learning engines (MicroNet/DeepNet/Adam, the 0.4·Q+0.3·prior+0.3·rewardNet blend, adaptive neural weight 0.25–0.80, replay), 10 self-improvement (implied ±0.65/−0.75, EMA 0.35, retire ≤ −0.45), 11 next-token (trigram stupid backoff 0.4/0.16, hybrid 0.6), 12 Lexicon, 13 TransformerLM (full config table, windowing, Loop mode, generation guards), 14 byte tokenizer (4+256+merges token space, ByteMapper), 15 ModelLab workshop (C#-only), 16 weight I/O & GPT-2/Llama translation (C#-only).
+- **Perception**: 17 vision (55-object backend, spatial/color/brightness hints; Py twin reads real pixels), 18 imaging codecs, 19 audio + DSP suite, 20 embeddings (FNV-1a dual-hash scheme, weights 1.0/0.7/0.35), 21 multilingual (14 languages, script verdicts), 22 translation pack (phrasebook coverage honesty, StreamTranslator, DTW speech commands).
+- **Action**: 23 tools (the ITool contract, all built-ins incl. the three ManualOnly web tools, the five-step auto-invocation gate), 24 web (search-into-results, ExploreSite, honest bot-UA fallback), 25 code (scaffolds, string-aware analyzer, five SQL dialects, fence parsing), 26 coding agent (C#-only), 27 data analytics (C#-only), 28 music (C#-only pack; Py WAV melodies), 29 security (all 11 rule ids, C#-only), 30 media generation (intent regexes, source–filter speech synthesis, media store).
+- **Infrastructure**: 31 export (archive vs runnable GGUF, metadata keys, safetensors sharding, ChatJinja), 32 persistence (the snapshot, 19 SQLite tables, restore semantics), 33 CLI & demos (both demos' slash commands, shipped corpora).
+
+Each guide ends with an explicit Python-twin status and a Gotchas list; the index links from DOCUMENTATION.md's intro. CognifyPy carries the identical set (`docs/guides/`).

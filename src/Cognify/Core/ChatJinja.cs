@@ -6,6 +6,8 @@ namespace Cognify.Core;
 /// <summary>Thrown when a Jinja chat template cannot be parsed or rendered.</summary>
 public sealed class JinjaException : CognifyException
 {
+    /// <summary>Creates the exception with a description of the parse or render failure.</summary>
+    /// <param name="message">Human-readable message, usually naming the template fragment that failed.</param>
     public JinjaException(string message) : base(message) { }
 }
 
@@ -14,10 +16,17 @@ public sealed class JinjaException : CognifyException
 /// <c>message.reasoning_content is string</c> works without a key check).</summary>
 public sealed class JUndefined
 {
+    /// <summary>The single undefined value — use this instance rather than creating or comparing types.</summary>
     public static readonly JUndefined Instance = new();
     private JUndefined() { }
+    /// <summary>Renders as the empty string, matching Jinja's silent undefined output.</summary>
+    /// <returns>An empty string.</returns>
     public override string ToString() => "";
+    /// <summary>Undefined compares equal only to another undefined (Jinja equality).</summary>
+    /// <param name="other">Value to compare against.</param>
+    /// <returns>True when <paramref name="other"/> is also the undefined value.</returns>
     public override bool Equals(object? other) => other is JUndefined;
+    /// <summary>Same hash code for every undefined value, keeping Equals consistent.</summary>
     public override int GetHashCode() => "undefined".GetHashCode();
 }
 
@@ -29,15 +38,33 @@ public sealed class JNamespace
     private readonly Dictionary<string, object?> _fields =
         new(StringComparer.Ordinal);
 
+    /// <summary>Builds the namespace with its initial fields, as written in a
+    /// template's <c>namespace(k=v, ...)</c> call.</summary>
+    /// <param name="fields">Initial name/value pairs (values may be undefined).</param>
     public JNamespace(IEnumerable<KeyValuePair<string, object?>> fields)
     {
         foreach (var (k, v) in fields) _fields[k] = v;
     }
 
+    /// <summary>Reports whether the field exists — unlike reads, which return
+    /// undefined for missing names.</summary>
+    /// <param name="name">Field name.</param>
+    /// <returns>True if the field was ever assigned, even to undefined.</returns>
     public bool Has(string name) => _fields.ContainsKey(name);
+    /// <summary>Reads a field; missing names yield the undefined value so chained
+    /// attribute access keeps propagating silently.</summary>
+    /// <param name="name">Field name.</param>
+    /// <returns>The field value, or the undefined value if unset.</returns>
     public object? Get(string name) => _fields.TryGetValue(name, out var v) ? v : JUndefined.Instance;
+    /// <summary>Writes a field — the target of <c>{% set ns.attr = ... %}</c> assignments
+    /// that accumulate state across loop iterations.</summary>
+    /// <param name="name">Field name.</param>
+    /// <param name="value">New value (may be null or undefined).</param>
     public void Set(string name, object? value) => _fields[name] = value;
+    /// <summary>Current field values, exposed for serialization — the tojson
+    /// filter dumps these sorted by key.</summary>
     public IReadOnlyDictionary<string, object?> Fields => _fields;
+    /// <summary>Renders like the call that built it, e.g. <c>namespace(a='x')</c>.</summary>
     public override string ToString()
         => "namespace(" + string.Join(", ", _fields.OrderBy(p => p.Key, StringComparer.Ordinal)
                .Select(p => $"{p.Key}={ChatJinja.Repr(p.Value)}")) + ")";
@@ -447,23 +474,39 @@ public static class ChatJinja
 /// <summary>A string/list/dict method awaiting a call (m.content.split(x)).</summary>
 internal sealed class BoundMethod
 {
+    /// <summary>Binds a method name to its receiver for later invocation.</summary>
+    /// <param name="target">Object the method was called on.</param>
+    /// <param name="name">Method name, e.g. "split" or "upper".</param>
     public BoundMethod(object? target, string name) { Target = target; Name = name; }
-    public object? Target; public string Name;
+    /// <summary>The object the method was called on.</summary>
+    public object? Target;
+    /// <summary>The method name to dispatch (string, dict and list methods).</summary>
+    public string Name;
 }
 
 /// <summary>Explicit tuple output node value: renders like Python's
 /// "(1, 2)" (single element "(1,"), iterates as a sequence.</summary>
 internal sealed class JTuple
 {
+    /// <summary>Wraps the tuple's elements.</summary>
+    /// <param name="items">Elements in written order.</param>
     public JTuple(List<object?> items) { Items = items; }
+    /// <summary>The tuple elements, in written order.</summary>
     public List<object?> Items;
 }
 
 /// <summary>One expression-lexer token (num/str/name/op/end).</summary>
 internal sealed class Tok
 {
+    /// <summary>Builds a token of the given kind.</summary>
+    /// <param name="kind">Token kind: "num", "str", "name", "op" or "end".</param>
+    /// <param name="value">Payload — the parsed literal, name or operator text.</param>
     public Tok(string kind, object? value) { Kind = kind; Value = value; }
-    public string Kind; public object? Value;
+    /// <summary>Token kind: "num", "str", "name", "op" or "end".</summary>
+    public string Kind;
+    /// <summary>Payload — parsed number, string, identifier or operator; null for "end".</summary>
+    public object? Value;
+    /// <summary>Debug form, e.g. <c>&lt;op ==&gt;</c>.</summary>
     public override string ToString() => $"<{Kind} {Value}>";
 }
 
@@ -482,6 +525,8 @@ internal sealed class ExprParser
     private int _i;
     private readonly string _source;
 
+    /// <summary>Tokenizes the expression text and positions the stream at its start.</summary>
+    /// <param name="source">Expression source — the inside of a tag, e.g. <c>tools | tojson</c>.</param>
     public ExprParser(string source)
     {
         _source = source;
@@ -489,10 +534,24 @@ internal sealed class ExprParser
     }
 
     // Raw token access for the template parser's for/set target scanning.
+    /// <summary>Consumes and returns the next raw token — the template parser
+    /// scans for/set targets (names, commas, dots) that are not expressions.</summary>
+    /// <returns>The consumed token.</returns>
     public Tok NextRaw() => Next();
+    /// <summary>Consumes the next raw token when it is the given operator, as used
+    /// when scanning for/set targets for '=' and parentheses.</summary>
+    /// <param name="op">Operator to match, e.g. "=" or "(".</param>
+    /// <returns>The matched operator, or null when the next token differs.</returns>
     public string? AcceptOpRaw(string op) => AcceptOp(op);
+    /// <summary>Consumes the next raw token when it is the given name, as used when
+    /// scanning for/set targets for the separating "in".</summary>
+    /// <param name="name">Keyword to match, e.g. "in".</param>
+    /// <returns>The matched name, or null when the next token differs.</returns>
     public string? AcceptNameRaw(string name) => AcceptName(name);
 
+    /// <summary>Parses a complete expression without tuple-splitting and requires the
+    /// stream to be exhausted — used for iterator and set-value expressions.</summary>
+    /// <returns>The root expression node.</returns>
     public Expr ParseRest()
     {
         var node = Ternary();
@@ -524,6 +583,9 @@ internal sealed class ExprParser
             throw new JinjaException($"expected '{op}' in expression: {_source}");
     }
 
+    /// <summary>Parses a complete expression; trailing commas turn it into an
+    /// explicit tuple node (what <c>{{ a, b }}</c>-style output renders as a pair).</summary>
+    /// <returns>The root expression node, or a tuple node for comma-separated expressions.</returns>
     public Expr Parse()
     {
         var node = Ternary();
@@ -856,11 +918,16 @@ internal sealed class TemplateParser
     private int _i;
     private bool _pendingLstrip;
 
+    /// <summary>Prepares the parser over the lexer's token list.</summary>
+    /// <param name="tokens">Template tokens as (kind, payload, left-strip, right-strip).</param>
     public TemplateParser(List<(string, string, bool, bool)> tokens)
     {
         _tokens = tokens;
     }
 
+    /// <summary>Parses the whole template into a statement tree; a stray
+    /// elif/else/endif-style tag raises.</summary>
+    /// <returns>The root statement list.</returns>
     public List<Stmt> Parse()
     {
         var (body, stop, _) = Body(Array.Empty<string>());
@@ -1047,11 +1114,18 @@ internal sealed class Renderer
     private readonly List<Stmt> _tree;
     private readonly StringBuilder _out = new();
 
+    /// <summary>Parses the lexed tokens into the statement tree that Run executes.</summary>
+    /// <param name="template">Original template text (kept for context in diagnostics).</param>
+    /// <param name="tokens">Template tokens from the lexer.</param>
     public Renderer(string template, List<(string, string, bool, bool)> tokens)
     {
         _tree = new TemplateParser(tokens).Parse();
     }
 
+    /// <summary>Executes the statement tree and returns the accumulated output.</summary>
+    /// <param name="scopes">Scope stack seeded with the template context;
+    /// loops push and pop a per-iteration scope on top of it.</param>
+    /// <returns>The fully rendered template text.</returns>
     public string Run(List<Dictionary<string, object?>> scopes)
     {
         Exec(_tree, scopes);

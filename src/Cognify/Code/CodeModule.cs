@@ -248,6 +248,7 @@ public sealed class CodeModule : CognitiveModuleBase
 /// <summary>Tiny extension used for line counts in messages.</summary>
 internal static class StringLineExtensions
 {
+    /// <summary>Counts lines (\n-separated; CRLF-safe).</summary>
     public static int CountLines(this string s) =>
         s.Length == 0 ? 0 : s.Replace("\r\n", "\n", StringComparison.Ordinal).Count(c => c == '\n') + 1;
 }
