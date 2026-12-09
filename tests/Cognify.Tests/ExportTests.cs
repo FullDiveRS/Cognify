@@ -438,7 +438,7 @@ public class ExportTests : IDisposable
         var template = gguf.Metadata["tokenizer.chat_template"].AsString();
         Assert.Contains("tools | tojson", template);
         Assert.Contains("enable_thinking", template);        // Qwen3-style kwarg honored
-        Assert.Contains("assistant: thought:", template);    // thinking mind's cue
+        Assert.Contains("assistant thought", template);      // thinking mind's cue (word tokenizer: no punctuation)
 
         // The capability manifest rides inside the template (a Jinja set, no
         // render output) and agrees with the KV metadata.
@@ -474,7 +474,7 @@ public class ExportTests : IDisposable
         Assert.False(gguf.Metadata["cognify.thinking.enabled"].AsBool());
         var template = gguf.Metadata["tokenizer.chat_template"].AsString();
         Assert.DoesNotContain("thought:", template);         // no cue — this mind cannot think
-        Assert.EndsWith("assistant:", template);
+        Assert.EndsWith("assistant", template);
         Assert.Contains("cognify_manifest", template);
     }
 
@@ -489,7 +489,7 @@ public class ExportTests : IDisposable
         var result = MindExporter.ExportGgufForLlamaCpp(mind, path);
 
         var cfg = mind.NeuralLanguageModel.Config;
-        Assert.Equal(2 + cfg.Layers * 12 + 2, result.TensorCount);
+        Assert.Equal(3 + cfg.Layers * 12 + 2, result.TensorCount);   // + untied output head
 
         var gguf = new GgufReader(path);
         Assert.Equal("gpt2", gguf.Metadata["general.architecture"].AsString());
@@ -500,8 +500,10 @@ public class ExportTests : IDisposable
         Assert.Equal(1e-5f, gguf.Metadata["gpt2.attention.layer_norm_epsilon"].AsFloat32());
         Assert.Equal("gpt2", gguf.Metadata["tokenizer.ggml.model"].AsString());
 
-        // Exactly the tensor set llama.cpp's gpt2 graph loads (output head tied → absent).
-        var expected = new List<string> { "token_embd.weight", "position_embd.weight" };
+        // Exactly the tensor set llama.cpp's gpt2 graph loads (untied head:
+        // token_embd for input, output.weight for sampling — see the
+        // exporter's bare-twin squash note).
+        var expected = new List<string> { "token_embd.weight", "output.weight", "position_embd.weight" };
         for (int l = 0; l < cfg.Layers; l++)
             expected.AddRange(new[]
             {
@@ -516,8 +518,16 @@ public class ExportTests : IDisposable
         Assert.Equal(expected, gguf.Tensors.Select(t => t.Name).ToList());
 
         // Logical shapes, outer first — [V, D] embeddings, [3D, D] fused QKV.
+        // Word-tokenizer minds export BOTH spellings of every word (Ġ-prefixed
+        // mid-line + bare line-initial) over the same embedding rows, plus the
+        // GPT-2 BPE scaffolding (byte alphabet + intermediate merge products,
+        // zero rows) that lets llama.cpp assemble whole words from bytes.
         int vocab = mind.NeuralLanguageModel.VocabularySize;
-        Assert.Equal(new long[] { vocab, cfg.Dim },
+        var tokens = gguf.Metadata["tokenizer.ggml.tokens"].AsStringArray();
+        int exportVocab = tokens.Count;
+        Assert.True(exportVocab >= 4 + 2 * (vocab - 4) + 256,
+            $"export vocab too small for words+bytes: {exportVocab}");
+        Assert.Equal(new long[] { exportVocab, cfg.Dim },
             gguf.Tensors.Single(t => t.Name == "token_embd.weight").Shape);
         Assert.Equal(new long[] { cfg.ContextLen, cfg.Dim },
             gguf.Tensors.Single(t => t.Name == "position_embd.weight").Shape);
@@ -525,26 +535,60 @@ public class ExportTests : IDisposable
             gguf.Tensors.Single(t => t.Name == "blk.0.attn_qkv.weight").Shape);
         Assert.Equal(new long[] { cfg.Dim * 3 },
             gguf.Tensors.Single(t => t.Name == "blk.0.attn_qkv.bias").Shape);
-        Assert.DoesNotContain(gguf.Tensors, t => t.Name == "output.weight");
+        Assert.Equal(new long[] { exportVocab, cfg.Dim },
+            gguf.Tensors.Single(t => t.Name == "output.weight").Shape);   // untied head, same [V, D]
 
         // Tokenizer: token count == embedding rows, specials verbatim, words
         // byte-unicode with a leading Ġ, merges rebuild the first word.
-        var tokens = gguf.Metadata["tokenizer.ggml.tokens"].AsStringArray();
-        Assert.Equal(vocab, tokens.Count);
         Assert.Equal(new[] { "<pad>", "<unk>", "<bos>", "<eos>" }, tokens.Take(4).ToArray());
         Assert.StartsWith("Ġ", tokens[4], StringComparison.Ordinal);
+        // the duplicate spelling: every Ġ-word is followed by its bare form
+        Assert.Equal(tokens[4][1..], tokens[5], StringComparer.Ordinal);
         Assert.Equal(2u, gguf.Metadata["tokenizer.ggml.bos_token_id"].AsUInt32());
         Assert.Equal(3u, gguf.Metadata["tokenizer.ggml.eos_token_id"].AsUInt32());
         var merges = gguf.Metadata["tokenizer.ggml.merges"].AsStringArray();
         Assert.NotEmpty(merges);   // llama.cpp refuses gpt2 vocabs without merges
-        var chars = new List<string>(tokens[4].Select(c => c.ToString()));
-        while (chars.Count > 1)
+
+        // GPT-2 BPE composability: every byte of the alphabet is a piece, and
+        // every merge RESULT is a vocab piece — llama.cpp drops characters it
+        // cannot symbolize, so a missing piece silently eats prompt text.
+        var pieceSet = new HashSet<string>(tokens, StringComparer.Ordinal);
+        Assert.True(pieceSet.Count(p => p.Length == 1) >= 256,
+            "the byte alphabet must be exported as single-char pieces");
+        foreach (var merge in merges)
         {
-            Assert.Contains(chars[0] + " " + chars[1], merges);
-            chars[0] += chars[1];
-            chars.RemoveAt(1);
+            var mp = merge.Split(' ', 2);
+            Assert.True(mp.Length == 2 && pieceSet.Contains(mp[0]) &&
+                        pieceSet.Contains(mp[1]) && pieceSet.Contains(mp[0] + mp[1]),
+            $"merge '{merge}' references symbols outside the exported vocab");
         }
-        Assert.Equal(tokens[4], string.Concat(chars));
+
+        // Greedy replay (llama.cpp's exact loop: lowest merge rank wins) must
+        // re-assemble EVERY multi-character piece — learned ranks guarantee it
+        // by construction, prefix chains would not ("woodwork" composes through
+        // "wood"+"work", while the "wo" of "work" fires inside it).
+        var rank = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (int i = 0; i < merges.Count; i++) rank[merges[i]] = i;
+        foreach (var piece in tokens.Where(p => p.Length > 1 &&
+                                                p is not ("<pad>" or "<unk>" or "<bos>" or "<eos>")))
+        {
+            var syms = new List<string>(piece.Select(c => c.ToString()));
+            while (syms.Count > 1)
+            {
+                int best = int.MaxValue, bestIdx = -1;
+                for (int i = 0; i + 1 < syms.Count; i++)
+                    if (rank.TryGetValue(syms[i] + " " + syms[i + 1], out int r) && r < best)
+                    {
+                        best = r;
+                        bestIdx = i;
+                    }
+                if (bestIdx < 0) break;
+                syms[bestIdx] += syms[bestIdx + 1];
+                syms.RemoveAt(bestIdx + 1);
+            }
+            Assert.True(syms.Count == 1 && syms[0] == piece,
+                $"greedy BPE cannot compose '{piece}': got [{string.Join(", ", syms)}]");
+        }
 
         // Fused QKV must equal [Wq; Wk; Wv] exactly (llama.cpp's c_attn layout).
         var fused = gguf.ReadTensor("blk.0.attn_qkv.weight");

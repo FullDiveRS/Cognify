@@ -1,10 +1,10 @@
 # 27 — Data analytics
 
-> **C#:** `src/Cognify/DataAnalytics/DataAnalyticsModule.cs` · **Python:** not ported · **Tests:** `CapabilityPackTests`
+> **C#:** `src/Cognify/DataAnalytics/DataAnalyticsModule.cs` · **Python:** `cognify/capabilities/data_analytics.py` · **Tests:** `CapabilityPackTests` (C#) · `test_capability_packs.py` (Python)
 
 ## What it is
 
-Spreadsheets in, spoken insight out. Paste a table (or a fenced markdown table) into a question and the module parses it, computes real statistics, and answers with the numbers *and* the narrative. Dependency-free and deterministic. **C#-only** in this release (Order 17, perception band).
+Spreadsheets in, spoken insight out. Paste a table (or a fenced markdown table) into a question and the module parses it, computes real statistics, and answers with the numbers *and* the narrative. Dependency-free and deterministic — available in **both twins** since the parity round (Python: `cognify/capabilities/data_analytics.py`, enabled with `MindBuilder("Quinn").enable_data_analytics()`).
 
 ## Parsing
 
@@ -37,7 +37,7 @@ Console.WriteLine(reply.Content);
 
 ## Python twin
 
-**Not ported** (parity matrix in [DOCUMENTATION.md §12](../DOCUMENTATION.md)) — Python's path to numbers today is the calculator tool and taught arithmetic.
+Fully ported: `cognify.capabilities.data_analytics` mirrors delimiter sniffing (`,`/`\t`/`;`/`|`), RFC-4180 quoted cells, fenced tables, per-column stats, Pearson correlations, least-squares regression with r², z-score outliers (2.5) and the frequency-keyed summarizer.
 
 ## Gotchas
 

@@ -66,7 +66,7 @@ public sealed record TransformerConfig
 
     /// <summary>Maximum windows sampled per training epoch (bounds CPU time on
     /// large corpora; each epoch sees a fresh random subset).</summary>
-    public int MaxWindowsPerEpoch { get; init; } = 96;
+    public int MaxWindowsPerEpoch { get; init; } = 512;
 
     /// <summary>Gradient clipping (global L2 norm) — keeps tiny-model training stable.</summary>
     public double GradClip { get; init; } = 1.0;
@@ -504,12 +504,18 @@ public sealed class TransformerLM
     {
         var clock = Stopwatch.StartNew();
 
-        // Build the token stream: sentences separated by explicit boundaries,
-        // so n-grams (here: attention patterns) never cross sentence ends.
-        var stream = new List<int>();
+        // Build the token stream: <bos> opens it once, sentences are separated
+        // by <eos>. llama.cpp (and Mind's own runtime) feed prompts as
+        // LEFT-ALIGNED token sequences whose turns are joined with <eos>, so
+        // training windows must cross sentence boundaries and sit at positions
+        // 0..k-1. The old per-sentence, left-<bos>-padded windows only ever
+        // showed <eos> as a line-final target and content at the window's
+        // RIGHT edge — layouts llama.cpp can never produce — so exported
+        // models answered boundary-token (<eos>/<bos>) spam to any real
+        // prompt and conversation history was out-of-distribution.
+        var stream = new List<int> { BosId };
         foreach (var sentence in _buffer)
         {
-            stream.Add(BosId);
             foreach (var id in EncodeText(sentence)) stream.Add(id);
             stream.Add(EosId);
         }
@@ -526,53 +532,6 @@ public sealed class TransformerLM
             };
         }
 
-        // Training windows: EVERY contiguous subsequence of every sentence,
-        // left-padded with <bos> when shorter than the context. Covering all
-        // (start, end) pairs means every layout inference can produce —
-        // sentence-initial prefixes, mid-sentence fragments like
-        // "sat on the", long full windows, and the empty all-<bos> prompt —
-        // appears in training exactly as <see cref="PadTokens"/> builds it.
-        var windowsX = new List<int[]>();
-        var windowsY = new List<int[]>();
-        foreach (var sentence in _buffer)
-        {
-            var ids = new List<int> { BosId };
-            foreach (var id in EncodeText(sentence)) ids.Add(id);
-            ids.Add(EosId);
-
-            int len = ids.Count;
-            for (int st = 0; st < len - 1; st++)
-            {
-                int maxE = Math.Min(len, st + 1 + _cfg.ContextLen);
-                for (int e = st + 1; e < maxE; e++)
-                {
-                    // Context = ids[st..e-1] left-padded with <bos>; the
-                    // target row is the context shifted left with the true
-                    // next token appended at the last position.
-                    var x = new int[_cfg.ContextLen];
-                    int windowLen = e - st;
-                    int pad = _cfg.ContextLen - windowLen;
-                    for (int j = 0; j < pad; j++) x[j] = BosId;
-                    for (int j = 0; j < windowLen; j++) x[pad + j] = ids[st + j];
-                    windowsX.Add(x);
-
-                    var y = new int[_cfg.ContextLen];
-                    for (int j = 0; j < _cfg.ContextLen - 1; j++) y[j] = x[j + 1];
-                    y[_cfg.ContextLen - 1] = ids[e];
-                    windowsY.Add(y);
-                }
-            }
-        }
-
-        int epochWindowCount = Math.Min(windowsX.Count, _cfg.MaxWindowsPerEpoch);
-        var order = Enumerable.Range(0, windowsX.Count).ToArray();
-        var rng = new Random(_cfg.Seed + _epochsTrained * 7919);
-        double initialLoss = double.NaN, finalLoss = double.NaN;
-
-        // The training loop: each epoch shuffles the windows, runs Adam
-        // batches at the run's learning rate, reports the epoch loss to the
-        // Progress callback, then decays the rate. Patience + MinDelta stop
-        // the run early when the loss stops improving.
         int planned = Math.Max(1, options.Epochs);
         double lr = options.LearningRate ?? _cfg.LearningRate;
         var perEpoch = new List<double>();
@@ -581,9 +540,41 @@ public sealed class TransformerLM
         int stagnant = 0, ran = 0;
         bool stoppedEarly = false;
 
+        // The training loop: the window set is SAMPLED ONCE — contiguous
+        // LEFT-ALIGNED slices stream[i..i+k) at positions 0..k-1 (k ≤
+        // ContextLen), targets shifted left with the true next stream token
+        // at position k-1, positions ≥ k masked out of the loss. Every
+        // window length occurs at every stream position, exactly the layouts
+        // llama.cpp's left-aligned prompts (and PadTokens' truncation)
+        // produce. A fixed set keeps the per-epoch losses comparable (each
+        // epoch sees the same windows in a fresh order); a fresh set every
+        // epoch would make the loss fluctuate with the sample, not the
+        // learning.
+        var rng = new Random(_cfg.Seed + _epochsTrained * 7919);
+        int sLen = stream.Count;
+        int epochWindowCount = Math.Min(_cfg.MaxWindowsPerEpoch, sLen - 1);
+        var windowsX = new List<int[]>(epochWindowCount);
+        var windowsY = new List<int[]>(epochWindowCount);
+        var windowsK = new List<int>(epochWindowCount);
+        for (int w = 0; w < epochWindowCount; w++)
+        {
+            int i = rng.Next(sLen - 1);
+            int k = 1 + rng.Next(Math.Min(_cfg.ContextLen, sLen - i - 1));
+            var x = new int[_cfg.ContextLen];
+            for (int j = 0; j < k; j++) x[j] = stream[i + j];
+            var y = new int[_cfg.ContextLen];
+            for (int j = 0; j + 1 < k; j++) y[j] = x[j + 1];
+            y[k - 1] = stream[i + k];   // true next token; i + k < sLen
+            windowsX.Add(x);
+            windowsY.Add(y);
+            windowsK.Add(k);
+        }
+        var order = Enumerable.Range(0, epochWindowCount).ToArray();
+        double initialLoss = double.NaN, finalLoss = double.NaN;
+
         for (int e = 0; e < planned; e++)
         {
-            // Fisher-Yates with the epoch rng, then take a bounded sample.
+            // Fisher-Yates with the epoch rng, then take the whole set.
             for (int i = order.Length - 1; i > 0; i--)
             {
                 int j = rng.Next(i + 1);
@@ -596,7 +587,7 @@ public sealed class TransformerLM
             for (int start = 0; start < epochWindowCount; start += _cfg.BatchSize)
             {
                 int end = Math.Min(epochWindowCount, start + _cfg.BatchSize);
-                double loss = TrainBatch(windowsX, windowsY, order, start, end, lr);
+                double loss = TrainBatch(windowsX, windowsY, windowsK, order, start, end, lr);
                 if (double.IsNaN(initialLoss)) initialLoss = loss;
                 lossSum += loss * (end - start);
                 lossN += end - start;
@@ -626,7 +617,7 @@ public sealed class TransformerLM
         return new TransformerTrainingReport
         {
             Epochs = ran,
-            Windows = epochWindowCount,
+            Windows = ran > 0 ? epochWindowCount : 0,
             InitialLoss = double.IsNaN(initialLoss) ? finalLoss : initialLoss,
             FinalLoss = finalLoss,
             Parameters = ParameterCount,
@@ -638,8 +629,11 @@ public sealed class TransformerLM
         };
     }
 
-    // Trains one Adam batch of windows at the given rate; returns the batch's mean loss.
-    private double TrainBatch(List<int[]> xs, List<int[]> ys, int[] order, int start, int end, double lr)
+    // Trains one Adam batch of sampled windows at the given rate; returns the
+    // batch's mean loss over the UNMASKED positions (a window of content
+    // length k trains positions 0..k-1 only — the tail positions hold no
+    // meaningful targets).
+    private double TrainBatch(List<int[]> xs, List<int[]> ys, List<int> ks, int[] order, int start, int end, double lr)
     {
         int t = _cfg.ContextLen, v = _vocab.Count;
         var grads = NewGrads();
@@ -649,12 +643,19 @@ public sealed class TransformerLM
         {
             var cache = ForwardWindow(xs[order[s]], training: true);
             var targets = ys[order[s]];
+            int k = Math.Min(ks[order[s]], t);
 
-            // Cross-entropy + softmax over the whole vocabulary, at every position.
+            // Cross-entropy + softmax over the whole vocabulary, at the
+            // unmasked positions (0..k-1); masked positions get zero gradient.
             var dLogits = new double[t][];
             for (int p = 0; p < t; p++)
             {
                 var row = new double[v];
+                if (p >= k)
+                {
+                    dLogits[p] = row;
+                    continue;
+                }
                 double lossRow = 0;
                 for (int i = 0; i < v; i++)
                 {
@@ -665,13 +666,13 @@ public sealed class TransformerLM
                         row[i] -= 1.0;
                     }
                 }
-                for (int i = 0; i < v; i++) row[i] /= t;   // mean over positions
+                for (int i = 0; i < v; i++) row[i] /= k;   // mean over trained positions
                 dLogits[p] = row;
                 lossSum += lossRow;
             }
-            lossSum /= t; // per-position mean for this window
 
             BackwardWindow(cache, targets, dLogits, grads);
+            lossSum /= k;   // per-position mean for this window
         }
 
         int batch = end - start;
@@ -1442,10 +1443,16 @@ public sealed class TransformerLM
             if (_epochsTrained == 0) return [];
 
             var tokens = EncodeContext(context);
-            var cache = ForwardWindow(PadTokens(tokens), training: false);
+            var window = PadTokens(tokens);
+            // The next-token logits live at the LAST CONTENT position (the
+            // window is left-aligned; positions beyond the prompt hold <pad>
+            // and are hidden by causal attention) — the same position
+            // llama.cpp reads after a prompt of n tokens.
+            var cache = ForwardWindow(window, training: false);
+            var last = Math.Min(tokens.Length, t) - 1;
             var probs = Softmax(_byteBias is null
-                ? cache.Logits[t - 1]
-                : BiasedLogits(cache.Logits[t - 1]));
+                ? cache.Logits[last]
+                : BiasedLogits(cache.Logits[last]));
 
             var candidates = new List<TokenPrediction>();
             for (int i = SpecialCount; i < _vocab.Count; i++)
@@ -1484,7 +1491,8 @@ public sealed class TransformerLM
                 int start = Math.Max(0, pos - _cfg.ContextLen);
                 var window = ids.GetRange(start, pos - start);
                 var cache = ForwardWindow(PadTokens([.. window]), training: false);
-                var probs = Softmax(cache.Logits[t - 1]);
+                // left-aligned window: the prediction lives at the last content position
+                var probs = Softmax(cache.Logits[window.Count - 1]);
                 sum += Math.Log(Math.Max(probs[ids[pos]], 1e-12));
                 n++;
             }
@@ -1509,7 +1517,9 @@ public sealed class TransformerLM
             {
                 var window = ids.Count > _cfg.ContextLen ? ids.TakeLast(_cfg.ContextLen).ToArray() : [.. ids];
                 var cache = ForwardWindow(PadTokens([.. window]), training: false);
-                var logits = _byteBias is null ? cache.Logits[t - 1] : BiasedLogits(cache.Logits[t - 1]);
+                // left-aligned: next-token logits sit at the last content position
+                var read = window.Length - 1;
+                var logits = _byteBias is null ? cache.Logits[read] : BiasedLogits(cache.Logits[read]);
 
                 // Temperature sampling over the real word tokens PLUS the
                 // end token — the stop behavior llama.cpp has (EOS is part
@@ -1574,6 +1584,9 @@ public sealed class TransformerLM
             foreach (var line in lines)
             {
                 if (string.IsNullOrWhiteSpace(line)) continue;
+                // A line mirrors the training stream: <bos> opens, tokens,
+                // <eos> closes. Windows are left-aligned slices — content at
+                // positions 0..k-1 — scored only on the unmasked positions.
                 var ids = new List<int> { BosId };
                 foreach (var id in EncodeText(line)) ids.Add(id);
                 ids.Add(EosId);
@@ -1584,16 +1597,14 @@ public sealed class TransformerLM
                     int maxE = Math.Min(len, st + 1 + _cfg.ContextLen);
                     for (int e = st + 1; e < maxE; e++)
                     {
-                        var x = new int[_cfg.ContextLen];
                         int windowLen = e - st;
-                        int pad = _cfg.ContextLen - windowLen;
-                        for (int j = 0; j < pad; j++) x[j] = BosId;
-                        for (int j = 0; j < windowLen; j++) x[pad + j] = ids[st + j];
+                        var x = new int[_cfg.ContextLen];
+                        for (int j = 0; j < windowLen; j++) x[j] = ids[st + j];   // left-aligned, <pad> tail
 
                         var cache = ForwardWindow(x, training: false);
-                        for (int p = 0; p < _cfg.ContextLen; p++)
+                        for (int p = 0; p < windowLen; p++)
                         {
-                            int y = p < _cfg.ContextLen - 1 ? x[p + 1] : ids[e];
+                            int y = p + 1 < windowLen ? x[p + 1] : ids[e];
                             nllSum -= Math.Log(Math.Max(cache.Probs[p][y], 1e-12));
                             positions++;
                         }
@@ -1606,20 +1617,21 @@ public sealed class TransformerLM
 
     private int t => _cfg.ContextLen;
 
-    // Pads short contexts on the left with <bos> so the window is always
-    // exactly ContextLen long (positional embeddings are position-bound).
+    // Aligns the context LEFT (content at positions 0..n-1) and fills the
+    // tail with <pad> — the exact layout the training windows carry (short
+    // slices of the stream zero-padded to ContextLen). Left-aligned content
+    // matches how llama.cpp feeds prompts; the tail is hidden by causal
+    // attention, so only the positions a real prompt occupies are ever read.
+    // Truncates to the last ContextLen tokens when the context is longer.
+    // (Keeps its historical name; it no longer pads with <bos>.)
     private int[] PadTokens(int[] tokens)
     {
         int tlen = _cfg.ContextLen;
         if (tokens.Length >= tlen) return tokens[^tlen..];
-        var padded = new int[tlen];
-        int padCount = tlen - tokens.Length;
-        // Left-padded positions use the BOS embedding rather than PAD so the
-        // first real token keeps a sensible "beginning" signal.
-        Array.Fill(padded, BosId);
-        for (int i = 0; i < tokens.Length; i++)
-            padded[padCount + i] = tokens[i];
-        return padded;
+        var window = new int[tlen];
+        Array.Fill(window, PadId);
+        tokens.CopyTo(window, 0);
+        return window;
     }
 
     // ------------------------------------------------------------------

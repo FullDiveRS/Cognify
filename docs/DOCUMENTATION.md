@@ -443,7 +443,7 @@ Python: the same feature set lives in `cognify.capabilities.code` (`generate_sca
 `MediaGenerationModule` recognizes generation intents ("generate an image of…", "create a video of… for 10 seconds", "say hello", "make a sound of…") and produces `MediaArtifact`s via a pluggable `IMediaBackend`. Images/video are deterministic specs derived from a prompt hash (same prompt = same artifact). Speech/audio is a **real, playable WAV**: 16-bit PCM, RIFF header, tone bursts per syllable with pitch variation, envelopes and click-free fades. `mind.GenerateMedia("hello world", MediaType.Speech)`; gallery via `mind.MediaGeneration.Gallery`; events via `mind.MediaGenerated`.
 
 ### 5.21 Coding agent — PLAN → DRAFT → AUDIT → REVISE → VERIFY
-A self-contained code-writing pipeline (`Cognify.CodingAgent`, module `coding_agent`, C#-only for now). A request like *"write a python class for a robot"* is recognized automatically and run through five stages, each recorded in a trace the mind can show:
+A self-contained code-writing pipeline (`Cognify.CodingAgent`; Python: `cognify.capabilities.coding_agent`, enabled with `enable_coding_agent()`). A request like *"write a python class for a robot"* is recognized automatically and run through five stages, each recorded in a trace the mind can show:
 
 1. **PLAN** — `DetectLanguage` (python / typescript / javascript / csharp, python by default) and `DetectTask` (class, function, script) from the natural-language request.
 2. **DRAFT** — `DraftCode` emits a clean scaffold (doc comments, `__init__`/constructor, `run`/`Main` entry) for the language + task pair.
@@ -458,10 +458,10 @@ var reply = dev.Ask("write a python class for a robot");
 // context.Bag["coding_agent.trace" / "coding_agent.findings" / "coding_agent.code"]
 ```
 
-Python: the drafting + analyzer half exists in the code capability (§5.19) — the full five-stage agent loop is C#-only in this release.
+Python: fully ported (`cognify.capabilities.coding_agent`) — and it owns the real VERIFY gate: `verify_python` compiles the draft with `compile()` and reports any syntax error, which the C# side deliberately defers here.
 
 ### 5.22 Data analytics — spreadsheets in, insight out
-`Cognify.DataAnalytics` (module `data_analytics`, C#-only for now) turns pasted tables into spoken insight. `ParseTable` sniffs the delimiter (`,` `\t` `;` `|` — the best dialect wins by cell-shape consistency), handles RFC-4180-style quoted cells and extracts fenced markdown tables. `AnalyzeTable` then computes, in one call: per-column stats (`ColumnStats` — mean/median/std/min/max for numeric columns, top values for text ones), Pearson correlations for every numeric pair, a least-squares regression of the last numeric column on the first (slope, intercept, r²), z-score outliers (`FindOutliers`, `DataAnalyticsOptions.OutlierZ` default 2.5), and a frequency-keyed extractive summary (`SummarizeText`, top sentences). Everything is dependency-free and deterministic.
+`Cognify.DataAnalytics` (Python: `cognify.capabilities.data_analytics`, enabled with `enable_data_analytics()`) turns pasted tables into spoken insight. `ParseTable` sniffs the delimiter (`,` `\t` `;` `|` — the best dialect wins by cell-shape consistency), handles RFC-4180-style quoted cells and extracts fenced markdown tables. `AnalyzeTable` then computes, in one call: per-column stats (`ColumnStats` — mean/median/std/min/max for numeric columns, top values for text ones), Pearson correlations for every numeric pair, a least-squares regression of the last numeric column on the first (slope, intercept, r²), z-score outliers (`FindOutliers`, `DataAnalyticsOptions.OutlierZ` default 2.5), and a frequency-keyed extractive summary (`SummarizeText`, top sentences). Everything is dependency-free and deterministic.
 
 ```csharp
 using var analyst = MindBuilder.Create("Quinn").WithDataAnalytics().Build();
@@ -473,7 +473,7 @@ Linus,90");
 // rows / columns / stats / correlations / regression / outliers
 ```
 
-Python: not ported yet — the analytics pack is C#-only in this release.
+Python: fully ported (`parse_table`, `analyze_table`, `summarize_text`, the `DataAnalyticsCapability`).
 
 ### 5.23 Music — a composer
 `Cognify.Music` (module `music`, action band) composes real music from a mood. Five moods — `happy`, `sad`, `epic`, `calm`, `energetic` — each carry scale, chord quality, progression and tempo; the prompt can refine them ("a sad slow song in D minor, 70 bpm" parses key and tempo) or extra words map onto a mood. `Compose(prompt, seed)` is deterministic per seed (the stimulus may carry one in `Metadata["seed"]`, otherwise `MusicOptions.Seed`): it builds intro / verse / chorus / outro sections from the mood's progression, walks the melody over chord tones, and layers bass and arpeggio voices.
@@ -486,7 +486,7 @@ var reply = composer.Ask("compose something epic");
 // media artifacts: WAV (playable) + MIDI (editable), mood "epic", seeded
 ```
 
-Python: partial — the media capability synthesizes prompt-driven WAV melodies with envelopes (`melody_from_prompt` / `synth_melody`), but the structured multi-section composition and MIDI export are C#-only so far.
+Python: fully ported as its own pack (`cognify.capabilities.music`: `compose`, `render_wav`, `render_midi`, the `MusicCapability`; enabled with `enable_music()`); the media capability still also synthesizes prompt-driven WAV melodies.
 
 ### 5.24 Security — the defensive auditor
 `Cognify.Security` (module `security`) is **defensive only**: it audits code and logs, it never exploits anything. Three surfaces:
@@ -501,7 +501,7 @@ var reply = guard.Ask("audit this code for security issues:\npassword = 'hunter2
 // spoken audit + Vulnerability records + SecurityScore
 ```
 
-Python: not ported yet — C#-only in this release.
+Python: fully ported (`cognify.capabilities.security`: `audit_code`, `password_strength`, `audit_log`, `security_score`, the `SecurityCapability`; enabled with `enable_security()`).
 
 ### 5.25 Translation & speech commands — languages, streamed and spoken
 `Cognify.Translation` (module `translation`, perception band) is an offline translator with a phrase-first design and a small-vocabulary speech recognizer. Targets are English ↔ Spanish / French / German / Chinese (`ParseTarget` understands "translate X to German", aliases like `español`/`fr`/`de`/`mandarin`/`zh`).
@@ -517,7 +517,7 @@ var stream = new Cognify.Translation.StreamTranslator("fr");
 foreach (var line in stream.Feed("Hello there. How are you?")) Console.WriteLine(line);
 ```
 
-Python: partial — `cognify.capabilities.multilingual` carries the script detection (Latin/Cyrillic/Han/Kana/Hangul) and an 11-language phrasebook with a mini dictionary, but the full EN↔ES/FR/DE/ZH translator, `StreamTranslator` and DTW speech commands are C#-only so far; the Python media capability instead *generates* spoken WAV from speech intents.
+Python: fully ported (`cognify.capabilities.translation`: `translate_text` with coverage, `StreamTranslator`, the DTW `SpeechRecognizer`, the `TranslationCapability`; enabled with `enable_translation()`); the 11-language phrasebook in `cognify.capabilities.multilingual` remains as before, and the media capability still *generates* spoken WAV from speech intents.
 
 ### 5.26 Extend it yourself
 Implement `ICognitiveModule` (or derive from `CognitiveModuleBase`) and `WithModule(...)` it. Custom modules can produce responses too — earlier modules win; thinking defers to them.
@@ -673,7 +673,7 @@ When to use it: byte-level costs some sequence length (text expands into pieces)
 
 ### 6.6 The model workshop — ModelLab (C#)
 
-`Cognify.Learning.ModelLab` is the workbench for training, extending and checkpointing a transformer **outside the Mind** — with feature heads and byte-editable weights. (C#-only in this release; the Python twin has not ported the workshop yet.)
+`Cognify.Learning.ModelLab` is the workbench for training, extending and checkpointing a transformer **outside the Mind** — with feature heads and byte-editable weights. (Python: `cognify.learning.model_lab` — fully ported, including checkpoint architecture restore.)
 
 ```csharp
 using Cognify.Learning;
@@ -741,7 +741,7 @@ Export APIs take a **file** path; an existing directory target writes the file i
 
 **Diagnosing any GGUF** — `GgufDiagnostics.Inspect(path)` (Python: `cognify.export.diagnostics`) parses GGUF v2/v3 — including files from other tools — and reports which quantization types it actually contains against llama.cpp's ggml type table, plus a verdict and next steps. If a GGUF refuses to load with "tensor layout does not match this build's quantization types", the file carries quant types newer than the installed build (dynamic quants from publisher forks, MXFP4) — pick another quant, use the named build, or re-quantize an F32 source with `llama-quantize`.
 
-**Weight import, editing and translation** (`Cognify.Learning.WeightIO`, C#-only in this release) — the reading complement to the exporters above; everything lands in `WeightTensor(name, shape, double[] data)` records:
+**Weight import, editing and translation** (`Cognify.Learning.WeightIO`; Python: `cognify.learning.weight_io` — fully ported) — the reading complement to the exporters above; everything lands in `WeightTensor(name, shape, double[] data)` records:
 
 | Source | Reader | Coverage |
 |---|---|---|
@@ -979,10 +979,10 @@ Cognify/                       CognifyPy/
 │   └── Persistence/           # SQLite store
 ├── demo/Cognify.Demo          # showcase
 ├── demo/Cognify.Yume          # Yume walkthrough
-└── tests/Cognify.Tests/       # 51 files, 784 tests
+└── tests/Cognify.Tests/       # 51 files, 791 tests
 ```
 
-Both suites stay green on every change (C# `dotnet test` — **784 tests** across 51 files; Python `pytest` — **727 test functions** across 37 files plus the shared `tests/templates` + `tests/goldens` chat-template fixtures both suites must reproduce byte-for-byte). The twins started as behavioral mirrors with matching names, defaults and reports, and everything marked ✅ below behaves identically on both sides; the recent C# capability packs and the model workshop have **not** been ported to CognifyPy yet — this table is the honest map (details in the sections marked "C#-only"):
+Both suites stay green on every change (C# `dotnet test` — **791 tests** across 51 files; Python `pytest` — **768 test functions** across 39 files plus the shared `tests/templates` + `tests/goldens` chat-template fixtures both suites must reproduce byte-for-byte). The twins are behavioral mirrors with matching names, defaults and reports. The capability packs and the model workshop/weight layer landed in CognifyPy in the parity round — everything marked ✅ below behaves identically on both sides, and this table stays the honest map:
 
 | Feature area | Cognify (C#) | CognifyPy |
 |---|---|---|
@@ -991,13 +991,16 @@ Both suites stay green on every change (C# `dotnet test` — **784 tests** acros
 | Byte-level tokenizer, trainable BPE, HF tokenizer-file export | ✅ | ✅ |
 | GGUF / safetensors / llama.cpp export, built-in Jinja chat templates | ✅ | ✅ |
 | Imaging codecs (PNG adaptive filters, JPEG, BMP, PNM, GIF) | ✅ | ✅ |
-| Media: WAV synthesis, AVI/GIF video | ✅ | ✅ (MIDI export C#-only) |
+| Media: WAV synthesis, AVI/GIF video | ✅ | ✅ |
 | Code scaffolds, SQL dialects, TypeScript, string-aware analyzer, fence parsing | ✅ | ✅ |
 | Web search + site/page exploration + search-into-results | ✅ | ✅ (same behavior, different names) |
-| Model workshop — ModelLab, feature heads, checkpoints, byte weights (§6.6) | ✅ | ❌ not yet ported |
-| Weight I/O — safetensors/NumPy/GGUF readers, `.cogw`, GPT-2/Llama translation (§8) | ✅ | ❌ (GGUF reader only) |
-| Coding agent / data analytics / security packs (§5.21–5.24) | ✅ | ❌ not yet ported |
-| Translation pack — phrasebook → ES/FR/DE/ZH, StreamTranslator, DTW speech commands (§5.25) | ✅ | partial (11-language phrasebook, script detection) |
+| Model workshop — ModelLab, feature heads, checkpoints, byte weights (§6.6) | ✅ | ✅ (`cognify/learning/model_lab.py`) |
+| Weight I/O — safetensors/NumPy/GGUF readers, `.cogw`, GPT-2/Llama translation (§8) | ✅ | ✅ (`cognify/learning/weight_io.py`; the path-based GGUF reader/diagnostics also remain) |
+| Coding agent / data analytics / security packs (§5.21–5.24) | ✅ | ✅ (`cognify/capabilities/…`; the Py coding agent owns the real `compile()` VERIFY gate) |
+| Translation pack — phrasebook → ES/FR/DE/ZH, StreamTranslator, DTW speech commands (§5.25) | ✅ | ✅ (`cognify/capabilities/translation.py`; the 11-language phrasebook also remains) |
+| Music pack — five moods, sections, WAV + MIDI (§5.23) | ✅ | ✅ (`cognify/capabilities/music.py`) |
+| Mind conveniences — `Observe`/`observe`, `Stats()`/`stats()`, `See`/`see`, `Hear`/`hear`, `ExploreWeb`/`explore_web` | ✅ | ✅ |
+| Built-in tools — clock, calculator, text-stats, random-number, unit-convert (+ ManualOnly web trio) | ✅ | ✅ (same five local built-ins; names differ slightly, e.g. `text-stats` vs `text stats`) |
 
 Determinism is seeded (`Seed = 42`); the only C# dependency is `Microsoft.Data.Sqlite`; CognifyPy uses the standard library only (zero runtime dependencies). License: MIT.
 

@@ -1,10 +1,10 @@
 # 16 — Weight I/O & translation — C#
 
-> **C#:** `src/Cognify/Learning/WeightIO.cs` · **Python:** not ported (GGUF *reading* exists: `cognify/export/gguf.py` `read_gguf` / diagnostics) · **Tests:** `WeightIOTests`
+> **C#:** `src/Cognify/Learning/WeightIO.cs` · **Python:** `cognify/learning/weight_io.py` · **Tests:** `WeightIOTests` (C#) · `test_weight_lab.py` (Python)
 
 ## What it is
 
-The reading-and-editing complement to the exporters ([31 — Export](31-export.md)): load foreign checkpoints (safetensors, NumPy, GGUF), inspect and edit weights down to the **single byte**, translate GPT-2/Llama tensors into a live Cognify transformer, and round-trip models through a compact `.cogw` container. **C#-only.**
+The reading-and-editing complement to the exporters ([31 — Export](31-export.md)): load foreign checkpoints (safetensors, NumPy, GGUF), inspect and edit weights down to the **single byte**, translate GPT-2/Llama tensors into a live Cognify transformer, and round-trip models through a compact `.cogw` container. Available in **both twins** since the parity round (Python: `cognify/learning/weight_io.py`).
 
 ## Readers
 
@@ -43,7 +43,7 @@ WeightBridge.ApplyWeightStore(model, store);
 
 ## Python twin
 
-**Workshop/weight layer not ported.** Python reads GGUF (`read_gguf`, `diagnose_gguf`) and writes safetensors/GGUF, but has no `WeightStore`, no `.cogw`, no `ByteWeightTable`, no checkpoint translation — confirmed absent from `cognify/`.
+Fully ported: `cognify.learning.weight_io` mirrors the whole layer — `SafetensorsReader` (F64/F32/F16/**BF16**/ints/BOOL), `NumpyIo` (.npy v1/v2/v3, C/Fortran order, both endiannesses; .npz), `GgufWeights` (F32/F16/Q8_0), `WeightStore` (`.cogw`, byte edits on the raw float32 buffer), `ByteWeightTable`, `ExternalWeightTranslator` (GPT-2/Llama aliases, fused-QKV split, vocab reconciliation) and `WeightBridge` (the Py transformer gained `apply_tensors` for the write half). One honest note carried over from C#: the COGW/MIDI-style chunk headers in `.cogw` are little-endian exactly as the C# build writes them.
 
 ## Gotchas
 

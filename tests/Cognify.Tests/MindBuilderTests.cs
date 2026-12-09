@@ -145,4 +145,61 @@ public class MindBuilderTests
         var response = await mind.ProcessAsync(Stimulus.Text("hi"));
         Assert.False(string.IsNullOrWhiteSpace(response.Content));
     }
+
+    // ---- Observe + Stats: parity with the Python twin --------------------
+
+    [Fact]
+    public void Observe_FeedsTheCycleWithoutDemandingAnAnswer()
+    {
+        using var mind = MindBuilder.Create("Watcher").WithMemory().WithReasoning().Build();
+        var response = mind.Observe("sparrows are birds");
+        Assert.False(string.IsNullOrWhiteSpace(response.Content));
+        Assert.Equal(1, mind.CycleCount);
+        // The observation is remembered like any other statement.
+        Assert.NotNull(mind.Memory!.Recall("sparrows", max: 3).FirstOrDefault());
+        // And taught as a fact via the reasoning module's own parse step.
+        Assert.Equal(1, mind.Reasoning!.Knowledge.FactCount);
+    }
+
+    [Fact]
+    public void Stats_MirrorsThePythonTwinShape()
+    {
+        using var mind = MindBuilder.Create("Mirror")
+            .WithThinking().WithReasoning().WithMemory().WithEmotions()
+            .WithGoals(g => g.AddGoal("learn sailing", priority: 0.8))
+            .WithPersonality(p => p.Traits(openness: 0.7))
+            .WithSelfLearning()
+            .Build();
+        mind.Teach("birds are animals");
+        mind.Observe("hello world");
+        mind.EmotionalState!.Feel(Cognify.Emotions.EmotionType.Joy, 0.3);
+
+        var stats = mind.Stats();
+        Assert.Equal("Mirror", stats["name"]);
+        Assert.True((int)stats["cycles"]! >= 1);
+        Assert.Equal(1, stats["facts"]);
+        Assert.True((int)stats["memories"]! >= 2);
+        Assert.Equal(1, stats["goals_open"]);
+
+        var capabilities = (System.Collections.IEnumerable)stats["capabilities"]!;
+        Assert.Contains(capabilities.Cast<string>(), c => c == "reasoning");
+
+        var personality = Assert.IsType<Dictionary<string, double>>(stats["personality"]);
+        Assert.Equal(5, personality.Count);
+        Assert.Equal(0.7, personality["openness"], 6);
+
+        // The Python twin keeps emotion keys snake_case ("high_spirits").
+        var emotions = Assert.IsType<Dictionary<string, double>>(stats["emotions"]);
+        Assert.Contains("joy", emotions.Keys);
+
+        var thinking = Assert.IsType<Dictionary<string, object?>>(stats["thinking"]);
+        Assert.True((bool)thinking["enabled"]!);
+        Assert.Equal(50, ((Dictionary<string, int>)thinking["level_budgets"]!)["low"]);
+
+        var expression = Assert.IsType<Dictionary<string, object?>>(stats["expression"]);
+        Assert.Contains("show_thinking", expression.Keys);
+
+        var learning = Assert.IsType<Dictionary<string, object?>>(stats["learning"]);
+        Assert.Contains("neural_weight", learning.Keys);
+    }
 }

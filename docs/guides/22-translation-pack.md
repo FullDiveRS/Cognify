@@ -1,10 +1,10 @@
 # 22 — Translation pack
 
-> **C#:** `src/Cognify/Translation/TranslationModule.cs` · **Python:** not ported (the 11-language phrasebook lives in `cognify/capabilities/multilingual.py` instead) · **Tests:** `CapabilityPackTests`
+> **C#:** `src/Cognify/Translation/TranslationModule.cs` · **Python:** `cognify/capabilities/translation.py` · **Tests:** `CapabilityPackTests` (C#) · `test_capability_packs.py` (Python)
 
 ## What it is
 
-An offline translator with a phrase-first design plus a small-vocabulary **speech-command recognizer**: English ↔ Spanish / French / German / Chinese, sentence-at-a-time streaming, and DTW-based command recognition over raw PCM. Part of the capability packs — **C#-only** in this release (Python has the broader-but-shallower phrasebook; see [21 — Multilingual](21-multilingual.md)).
+An offline translator with a phrase-first design plus a small-vocabulary **speech-command recognizer**: English ↔ Spanish / French / German / Chinese, sentence-at-a-time streaming, and DTW-based command recognition over raw PCM. Part of the capability packs — available in **both twins** since the parity round (Python: `cognify/capabilities/translation.py`; the broader-but-shallower 11-language phrasebook also still lives in [21 — Multilingual](21-multilingual.md)).
 
 ## Targets and parsing
 
@@ -46,7 +46,7 @@ stream.Flush();
 
 ## Python twin
 
-**Not ported** as this pack. Python's `multilingual` capability carries script detection + an 11-language phrasebook + mini dictionary; the media capability instead *generates* spoken WAV from speech intents. The full translator, `StreamTranslator` and DTW recognizer are C#-only (parity matrix in [DOCUMENTATION.md §12](../DOCUMENTATION.md)).
+Fully ported: `cognify.capabilities.translation` mirrors the phrasebook (16 phrases × ES/FR/DE/ZH), the 20-entry word dictionary, coverage reporting, `StreamTranslator` and the DTW `SpeechRecognizer` (energy + ZCR + 8 log-spaced Goertzel bins, energy-VAD, band-constrained DTW, same 0.55 threshold). Attach with `MindBuilder("Vera").enable_translation()`. The media capability still *generates* spoken WAV from speech intents as before.
 
 ## Gotchas
 

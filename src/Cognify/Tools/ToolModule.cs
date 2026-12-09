@@ -309,6 +309,17 @@ public sealed class ToolModule : CognitiveModuleBase
                     args["text"] = text;
                     break;
 
+                case "low":
+                case "high":
+                    // Optional range bounds: the random-number tool reads
+                    // them ("between X and Y") from the raw input itself.
+                    break;
+
+                case "conversion":
+                    // The whole input is the conversion request ("10 km in miles").
+                    args["conversion"] = text;
+                    break;
+
                 default:
                     args[parameter] = text;
                     break;

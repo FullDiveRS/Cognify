@@ -246,4 +246,97 @@ public class ToolUseTests
         public ToolResult Execute(ToolInvocation invocation) =>
             ToolResult.Ok($"echo: {invocation.Arguments.GetValueOrDefault("message")}");
     }
+
+    // ---- Random tool: parity with the Python twin's "random number" ------
+
+    [Fact]
+    public void RandomTool_RollsInRange_AndSwapsInvertedBounds()
+    {
+        var tool = new RandomTool();
+        var roll = tool.Execute(new ToolInvocation
+        {
+            ToolName = "random number",
+            RawInput = "give me a random number between 5 and 20"
+        });
+        Assert.True(roll.Success, roll.Output);
+        Assert.InRange(System.Convert.ToDouble(roll.Data["value"], System.Globalization.CultureInfo.InvariantCulture), 5, 20);
+
+        // A guessed/inverted range still rolls (bounds swapped, Python parity).
+        var inverted = tool.Execute(new ToolInvocation
+        {
+            ToolName = "random number",
+            RawInput = "random number between 90 and 10"
+        });
+        Assert.True(inverted.Success, inverted.Output);
+        Assert.InRange(System.Convert.ToDouble(inverted.Data["value"], System.Globalization.CultureInfo.InvariantCulture), 10, 90);
+    }
+
+    [Fact]
+    public void RandomTool_CoinAndDice()
+    {
+        var tool = new RandomTool();
+
+        var coin = tool.Execute(new ToolInvocation { ToolName = "random number", RawInput = "flip a coin" });
+        Assert.True(coin.Success, coin.Output);
+        Assert.Matches("heads|tails", coin.Output);
+
+        var dice = tool.Execute(new ToolInvocation { ToolName = "random number", RawInput = "roll a dice" });
+        Assert.True(dice.Success, dice.Output);
+        Assert.InRange(System.Convert.ToInt32(dice.Data["value"], System.Globalization.CultureInfo.InvariantCulture), 1, 6);
+    }
+
+    [Fact]
+    public void RandomTool_RoutesThroughTheCycle()
+    {
+        using var mind = MindBuilder.Create("Agent").WithTools().Build();
+        var reply = mind.Ask("flip a coin");
+        Assert.Matches("heads|tails", reply.Content);
+    }
+
+    // ---- Unit conversion: parity with the Python twin's "unit convert" ---
+
+    [Fact]
+    public void UnitConvert_DistanceWeightTemperature()
+    {
+        var tool = new UnitConversionTool();
+
+        var km = tool.Execute(new ToolInvocation
+        {
+            ToolName = "unit convert",
+            Arguments = new Dictionary<string, string> { ["conversion"] = "10 km in miles" }
+        });
+        Assert.True(km.Success, km.Output);
+        Assert.Contains("6.21371", km.Output);
+
+        var temp = tool.Execute(new ToolInvocation
+        {
+            ToolName = "unit convert",
+            Arguments = new Dictionary<string, string> { ["conversion"] = "100 f to c" }
+        });
+        Assert.True(temp.Success, temp.Output);
+        Assert.Contains("37.7778", temp.Output);
+
+        var same = tool.Execute(new ToolInvocation
+        {
+            ToolName = "unit convert",
+            Arguments = new Dictionary<string, string> { ["conversion"] = "5 kg in kg" }
+        });
+        Assert.True(same.Success, same.Output);
+
+        // Unknown pairs fail honestly — never guessed (Python parity).
+        var unknown = tool.Execute(new ToolInvocation
+        {
+            ToolName = "unit convert",
+            Arguments = new Dictionary<string, string> { ["conversion"] = "3 furlongs in leagues" }
+        });
+        Assert.False(unknown.Success);
+    }
+
+    [Fact]
+    public void UnitConvert_RoutesThroughTheCycle()
+    {
+        using var mind = MindBuilder.Create("Agent").WithTools().Build();
+        var reply = mind.Ask("convert 10 km in miles");
+        Assert.Contains("6.21371", reply.Content);
+    }
 }

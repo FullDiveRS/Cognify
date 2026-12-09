@@ -201,3 +201,29 @@ One guide per feature, written from a fresh file:line-verified source sweep (thr
 - **Infrastructure**: 31 export (archive vs runnable GGUF, metadata keys, safetensors sharding, ChatJinja), 32 persistence (the snapshot, 19 SQLite tables, restore semantics), 33 CLI & demos (both demos' slash commands, shipped corpora).
 
 Each guide ends with an explicit Python-twin status and a Gotchas list; the index links from DOCUMENTATION.md's intro. CognifyPy carries the identical set (`docs/guides/`).
+
+## Round 8: full feature parity (C# ↔ CognifyPy)
+
+The user asked for parity both ways. Everything C# had that Python lacked is now ported, and everything Python had that C# lacked is now added — with mirrored tests on both sides.
+
+**Added to Cognify (C#):**
+- `Mind.Observe(text)` — the Python twin's `observe()`: runs the full cycle on a plain statement (salience 0.5) without demanding a question.
+- `Mind.Stats()` — the Python twin's `stats()`: the mind as a plain dictionary (`name/cycles/facts/memories/goals_open/capabilities/personality/emotions/thinking/expression/learning?`), emotion keys snake_case (`high_spirits`) for twin parity.
+- Two new built-in tools ported from Python: **random number** (dice/coin/range, inverted bounds still roll) and **unit convert** (km↔mi, kg↔lb, C↔F via `UnitSniffer`; unknown pairs fail honestly). `BuiltinTools.RegisterAll` now registers five local tools; `ToolModule.ExtractArguments` grew `low/high`/`conversion` cases.
+
+**Ported to CognifyPy (from the C# sources, line-faithful):**
+- **Security pack** (`cognify/capabilities/security.py`): all eleven rule ids with their regexes/severities/fixes, the 100 − 18/9/4 score, leet-normalizing password strength, brute-force/repeated-error log screening.
+- **Coding agent pack** (`cognify/capabilities/coding_agent.py`): PLAN→DRAFT→AUDIT→REVISE→VERIFY with the string-aware audit rules — and it owns the REAL VERIFY gate (`compile()`), which the C# side already deferred to the twin.
+- **Data analytics pack** (`cognify/capabilities/data_analytics.py`): delimiter sniffing, RFC-4180 cells, per-column stats, Pearson, least-squares regression with r², z-score outliers, frequency-keyed summarizer.
+- **Translation pack** (`cognify/capabilities/translation.py`): the 16-phrase × ES/FR/DE/ZH phrasebook, 20-entry word dictionary, coverage reporting, `StreamTranslator`, and the DTW `SpeechRecognizer` (energy + ZCR + 8 log-spaced Goertzel bins, energy-VAD, band-constrained DTW, threshold 0.55).
+- **Music pack** (`cognify/capabilities/music.py`): five moods, intro/verse/chorus/outro, chord-tone melody + bass + arpeggio, 16-bit 22050 Hz WAV and Type-1 MIDI (chunk headers little-endian byte-for-byte like the C# build — both tests walk them identically).
+- **Model workshop** (`cognify/learning/model_lab.py`): `ModelLab`/`FeatureHead`/`FineTuneReport` — train, fine-tune (lr×scale, early stop), feature heads over frozen mean embeddings, byte-weight tables, one-file checkpoints that restore their own architecture.
+- **Weight I/O** (`cognify/learning/weight_io.py`): `SafetensorsReader` (F64/F32/F16/BF16/ints/BOOL), `NumpyIo` (.npy v1/v2/v3, C/Fortran, both endiannesses; .npz), `GgufWeights` (F32/F16/Q8_0), byte-addressable `WeightStore` (`.cogw`), `ByteWeightTable`, `ExternalWeightTranslator` (GPT-2/Llama aliases, fused-QKV split, vocab reconciliation), `WeightBridge`.
+- Transformer gained `set_byte_weights`/`byte_weights` (byte-level-only, prediction/generation-only bias, persisted in snapshots) and `apply_tensors` (shape-checked write, embedding reconcile, Adam reset) — the two halves the workshop and bridge need.
+- Mind conveniences: `mind.see(description, data=…)` / `mind.hear(content, data=…)` (real pixel/waveform analysis when bytes are given, plain-text registration otherwise) and `mind.explore_web(url)` (single-page reader, scheme-less urls).
+
+**Composer parity fix:** a headline capability percept now wins the reply like a C# module response (first-module-wins) — `composer.headline_percept()` counts as a confident answer, and the impulse path yields to it. Previously the style learner could bury a capability's answer under a curious/emotional candidate.
+
+**Wiring:** builder grew `enable_coding_agent/enable_data_analytics/enable_security/enable_translation/enable_music`; `with_all_modules()` now enables all twelve capabilities (matching C# `WithAllModules`); `_HEADLINE_ORDER` gained the five new pack names.
+
+**Tests:** C# 791/791 green (new: Observe/Stats/random/unit-convert, both direct and through the cycle). Python: 25 capability-pack tests + 16 weight/lab tests added (`tests/test_capability_packs.py`, `tests/test_weight_lab.py`), every assertion mirroring its C# counterpart; the pre-existing suite stayed green.

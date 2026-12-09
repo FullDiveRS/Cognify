@@ -32,8 +32,10 @@ Tools validate their own arguments and return failed `ToolResult`s instead of th
 | `web-search` | **ManualOnly** — never auto-fires | ranked hits (+ optional read-into-result exploration) |
 | `web-fetch` | **ManualOnly** | one page's readable text |
 | `web-explore` | **ManualOnly** | multi-page site preview |
+| `random number` | "random number", "pick a number", "roll a dice/die", "flip/toss a coin" | dice (d6), coin (heads/tails), or a number in a range — inverted bounds still roll |
+| `unit convert` | "convert", "how many miles/km", "in celsius/fahrenheit" | `10 km in miles`, `100 f to c`; km↔mi, kg↔lb, C↔F; unknown pairs fail honestly |
 
-The Python twin's built-ins add **random** and **unit conversion** (and use a NL tool-call planner); C# ships exactly the six above.
+Both twins now ship the same five local built-ins (clock, calculator, text-stats, random-number, unit-convert) plus the three ManualOnly web tools; Python plans tool calls with a NL planner, C# with the trigger/argument pipeline above. Tool names differ slightly across twins (`text-stats` vs `text stats`, `clock` vs `current time`) — the C# names are API history, the new tools use the Python-parity names.
 
 ## Auto-invocation (the careful part)
 
