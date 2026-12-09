@@ -114,8 +114,128 @@ public static class LlamaCppGgufExporter
 
         var wte = tensors[$"{Prefix}wte"];                       // [V][D]
         var wpe = tensors[$"{Prefix}wpe"];                       // [C][D]
-        int vocabSize = (int)wte.Shape[0];
         int ffn = (int)tensors[$"{Prefix}l0.ffn.w1"].Shape[0];   // F1 rows = FFN width
+
+        // Word-tokenizer minds: llama.cpp's GPT-2 BPE distinguishes the
+        // line-initial spelling ("user" — bare) from the mid-line one
+        // (" user" → "Ġuser"), but Cognify's word tokenizer is position-blind
+        // and only ever trained the bare word. Export BOTH spellings as
+        // separate vocab entries pointing at the SAME trained embedding row,
+        // so a rendered prompt tokenizes to exactly the trained ids no matter
+        // where a word stands in the line. Byte-level exports keep the plain
+        // single-form vocabulary (their training text carried the raw bytes).
+        bool wordMode = cfg.Tokenizer == Cognify.Learning.ModelTokenizer.Word;
+        int embDim = (int)wte.Shape[1];
+        var pieces = new List<string>();
+        var data = new List<float>();
+        var pieceKinds = new List<OutputRowKind>();
+        if (wordMode)
+        {
+            pieces.EnsureCapacity(vocab.Count * 2);
+            data.EnsureCapacity(vocab.Count * 2 * embDim);
+            for (int id = 0; id < vocab.Count; id++)
+            {
+                bool special = id < 4;   // <pad> <unk> <bos> <eos>
+                pieces.Add(special ? vocab[id] : ByteEncode(vocab[id], leadingSpace: true));
+                data.AddRange(wte.Data[(id * embDim)..((id + 1) * embDim)]);
+                pieceKinds.Add(special ? OutputRowKind.Special : OutputRowKind.GForm);
+                if (!special)
+                {
+                    pieces.Add(vocab[id]);   // bare, line-initial spelling — same row
+                    data.AddRange(wte.Data[(id * embDim)..((id + 1) * embDim)]);
+                    pieceKinds.Add(OutputRowKind.Bare);
+                }
+            }
+        }
+        else
+        {
+            pieces.EnsureCapacity(vocab.Count);
+            data.EnsureCapacity(vocab.Count * embDim);
+            for (int id = 0; id < vocab.Count; id++)
+            {
+                bool special = id < 4;
+                pieces.Add(special ? vocab[id] : ByteEncode(vocab[id], leadingSpace: true));
+                data.AddRange(wte.Data[(id * embDim)..((id + 1) * embDim)]);
+                pieceKinds.Add(special ? OutputRowKind.Special : OutputRowKind.GForm);
+            }
+        }
+
+        // GPT-2 BPE composability: llama.cpp assembles every prompt word from
+        // single bytes via the merge ranks, and every merge RESULT must be a
+        // vocab piece — a vocab of only whole words cannot even start
+        // ("user" needs the intermediates 'us'/'use' in the vocab, and any
+        // character without a piece is silently DROPPED from the prompt).
+        // 1. Learn the merge order over the word pieces themselves (both
+        //    spellings, as independent documents) — greedy rank replay then
+        //    composes every word by construction, repeated substrings included.
+        var wordDocs = pieces.Where((_, i) => pieceKinds[i] != OutputRowKind.Special).ToList();
+        var (learnedMerges, learnedProducts) = LearnBpeMerges(wordDocs);
+        // 2. Append the full byte alphabet plus every learned intermediate
+        //    product with zero embedding rows. Trained ids stay stable
+        //    (appended at the end); untrained rows sit at logit 0 — mid-pack,
+        //    no more likely to be sampled than any wrong word, and the
+        //    export's sampling profile shapes generation anyway.
+        var known = new HashSet<string>(pieces, StringComparer.Ordinal);
+        var byteMap = ByteMap();
+        for (int b = 0; b < 256; b++)
+        {
+            if (known.Add(byteMap[b]))
+            {
+                pieces.Add(byteMap[b]);
+                data.AddRange(new float[embDim]);   // zero row
+                pieceKinds.Add(OutputRowKind.Untrained);
+            }
+        }
+        foreach (var product in learnedProducts)
+        {
+            if (known.Add(product))
+            {
+                pieces.Add(product);
+                data.AddRange(new float[embDim]);   // zero row
+                pieceKinds.Add(OutputRowKind.Untrained);
+            }
+        }
+        IReadOnlyList<string> exportPieces = pieces;
+        float[] wteData = data.ToArray();
+        long[] wteShape = new long[] { pieces.Count, embDim };
+        int vocabSize = pieces.Count;
+
+        // Untied output head: llama.cpp concatenates pieces byte-exactly, so
+        // generation must emit the Ġ-prefixed (mid-line) spelling — a bare
+        // piece loses its leading space ("knownto", "ianswer"). The trained
+        // head rows live on the BARE words (the runtime tokenizer is
+        // position-blind: EncodeContext only ever produces bare ids), so the
+        // export MIRRORS each trained row onto the Ġ twin and squashes the
+        // bare twin to a small positive scale: the sampling distribution
+        // keeps the trained logits on the Ġ ids (same ranking, no sign
+        // flips), bare twins sit far below, and the zero-row byte/intermediate
+        // ids stay behind trained words. <eos> keeps its full trained row —
+        // the model must be able to end its replies; pad, unk and bos are
+        // squashed like bare words.
+        var outputData = new List<float>(pieces.Count * embDim);
+        for (int i = 0; i < pieces.Count; i++)
+        {
+            float scale = pieceKinds[i] switch
+            {
+                OutputRowKind.GForm => 1f,
+                OutputRowKind.Special when pieces[i] == "<eos>" => 1f,   // the model must end its replies
+                OutputRowKind.Special => SquashScale,
+                OutputRowKind.Bare => SquashScale,
+                _ => 0f,   // untrained byte / intermediate piece
+            };
+            if (scale == 0f)
+            {
+                outputData.AddRange(new float[embDim]);
+                continue;
+            }
+            // Trained row of this piece: specials and byte-mode words keep
+            // their id; word-mode pairs share the trained row of vocab id
+            // 4 + (i-4)/2 (the Ġ twin and the bare twin of one trained word).
+            int trainedRow = wordMode && i >= 4 ? 4 + (i - 4) / 2 : i;
+            var row = wte.Data[(trainedRow * embDim)..((trainedRow + 1) * embDim)];
+            for (int c = 0; c < embDim; c++)
+                outputData.Add(scale * row[c]);
+        }
 
         // Context extension (opt-in): the transformer trained with learned
         // absolute position embeddings for cfg.ContextLen tokens, so that
@@ -161,7 +281,7 @@ public static class LlamaCppGgufExporter
         writer.AddUInt32("gpt2.attention.head_count", (uint)heads);
         writer.AddFloat32("gpt2.attention.layer_norm_epsilon", 1e-5f);
 
-        WriteTokenizer(writer, vocab);
+        WriteTokenizer(writer, exportPieces, learnedMerges);
 
         // Capability metadata — what the mind carries, tagged on the weights.
         WriteCapabilityMetadata(writer, mind);
@@ -207,7 +327,8 @@ public static class LlamaCppGgufExporter
         writer.AddUInt32("cognify.transformer.layers", (uint)layers);
         writer.AddUInt32("cognify.transformer.loop", (uint)loop);
 
-        Add(new TensorSpec("token_embd.weight", wte.Data, wte.Shape));      // [V][D], tied output head
+        Add(new TensorSpec("token_embd.weight", wteData, wteShape));      // [V][D] input embeddings; word-mode exports duplicate rows for the bare spellings
+        Add(new TensorSpec("output.weight", outputData.ToArray(), pieces.Count, embDim));   // [V][D] untied head: trained logits on the Ġ forms (see above)
         Add(new TensorSpec("position_embd.weight", wpeData, wpeShape));   // [C][D], interpolated when requested
 
         for (int l = 0; l < physicalLayers; l++)
@@ -269,9 +390,9 @@ public static class LlamaCppGgufExporter
                 report.Render());
 
         int tensorCount = written.Count;
-        if (tensorCount != 2 + physicalLayers * 12 + 2)
+        if (tensorCount != 3 + physicalLayers * 12 + 2)   // token_embd + untied output head + position_embd + blocks + output_norm pair
             throw new InvalidOperationException(
-                $"export self-check failed: wrote {tensorCount} tensors, expected {2 + physicalLayers * 12 + 2}");
+                $"export self-check failed: wrote {tensorCount} tensors, expected {3 + physicalLayers * 12 + 2}");
         return new LlamaCppGgufResult(fullPath, tensorCount, vocabSize, dim, heads,
             physicalLayers, context, ffn, new FileInfo(fullPath).Length);
     }
@@ -424,7 +545,8 @@ public static class LlamaCppGgufExporter
         // own format never reaches a GGUF.
         var template = mind.GenerateChatTemplate(manifest.Replace("'", "\\u0027"));
         ChatTemplateGenerator.VerifyExportedTemplate(template,
-            Convert.ToBoolean(thinking["enabled"]));
+            Convert.ToBoolean(thinking["enabled"]),
+            mind.NeuralLanguageModel.Config.Tokenizer == Cognify.Learning.ModelTokenizer.Word);
         writer.AddString("cognify.chat_template.generator", ChatTemplateMeta.Generator);
         writer.AddString("tokenizer.chat_template", template);
     }
@@ -558,27 +680,30 @@ public static class LlamaCppGgufExporter
     /// <summary>
     /// Writes the tokenizer.ggml metadata set: tokens in GPT-2 byte-unicode
     /// form (spaces become Ġ — the convention llama.cpp and transformers both
-    /// decode), per-token types, special-token ids, and BPE merges that
-    /// re-assemble every vocabulary word character by character so prompt
-    /// encoding reaches the word ids the model was trained with.
+    /// decode), per-token types, special-token ids, and the LEARNED BPE merge
+    /// ranks that re-assemble every vocabulary word so prompt encoding reaches
+    /// the word ids the model was trained with (see <see cref="LearnBpeMerges"/>).
     /// </summary>
-    private static void WriteTokenizer(GgufWriter writer, IReadOnlyList<string> vocab)
+    private static void WriteTokenizer(GgufWriter writer, IReadOnlyList<string> pieces,
+        IReadOnlyList<string> merges)
     {
-        var pieces = new List<string>(vocab.Count);
-        var types = new List<int>(vocab.Count);
-        for (int id = 0; id < vocab.Count; id++)
+        // pieces arrive FINAL: byte-unicode encoded, with the bare + Ġ
+        // duplicate spellings already applied for word-tokenizer minds, plus
+        // the byte alphabet and learned intermediates appended with zero rows.
+        // merges arrive in learned (rank) order.
+        var types = new List<int>(pieces.Count);
+        foreach (var piece in pieces)
         {
-            var word = vocab[id];
-            bool special = word is "<pad>" or "<unk>" or "<bos>" or "<eos>";
-            pieces.Add(special ? word : ByteEncode(word, leadingSpace: true));
-            types.Add(!special ? TokenNormal : id == 1 ? TokenUnknown : TokenControl);
+            bool special = piece is "<pad>" or "<unk>" or "<bos>" or "<eos>";
+            types.Add(!special ? TokenNormal
+                : piece == "<unk>" ? TokenUnknown : TokenControl);
         }
 
         writer.AddString("tokenizer.ggml.model", "gpt2");
         writer.AddString("tokenizer.ggml.pre", "default");
         writer.AddValue("tokenizer.ggml.tokens", GgufValueType.Array, pieces);
         writer.AddValue("tokenizer.ggml.token_type", GgufValueType.Array, types);
-        writer.AddValue("tokenizer.ggml.merges", GgufValueType.Array, BuildBpeMerges(vocab, pieces));
+        writer.AddValue("tokenizer.ggml.merges", GgufValueType.Array, merges);
         writer.AddUInt32("tokenizer.ggml.bos_token_id", 2);
         writer.AddUInt32("tokenizer.ggml.eos_token_id", 3);
         writer.AddUInt32("tokenizer.ggml.unknown_token_id", 1);
@@ -588,34 +713,136 @@ public static class LlamaCppGgufExporter
     }
 
     /// <summary>
-    /// BPE merge ranks that rebuild every vocabulary piece from single
-    /// characters: for each piece the chain ("Ġ","h"), ("Ġh","e"), … merges
-    /// the accumulated prefix with the next character, so BPE re-assembles
-    /// the whole piece and the tokenizer looks up the exact word id (the
-    /// merged symbol is immediately re-paired — repeated letters assemble
-    /// correctly). Pairs are deduplicated (first word wins; distinct words
-    /// only ever diverge at distinct next characters) and ranks follow word
-    /// order.
+    /// Learns the BPE merge order the way real tokenizers train: every
+    /// exported word piece (both spellings, as independent documents) starts
+    /// as its single characters; each round the globally most frequent
+    /// adjacent pair merges everywhere it occurs (ties broken deterministically
+    /// by first appearance), and the merged symbol becomes an intermediate
+    /// piece. The learned order is EXACTLY what greedy rank-based BPE in
+    /// llama.cpp replays — the training merge sequence for a word is its
+    /// greedy rank order restricted to that word — so every word composes
+    /// back to its trained id by construction, including words with repeated
+    /// substrings ("woodwork" composes through "wood"+"work", not a prefix
+    /// chain). A prefix-chain emission cannot guarantee this: a competing
+    /// pair from another word (the "wo" of "work" inside "woodwork") fires
+    /// first under greedy ranking and leaves the word fragmented.
+    /// Returns the ordered merge keys ("left right") and every multi-character
+    /// product the merges create (the export appends them to the vocabulary
+    /// with zero embedding rows). A final greedy simulation over every
+    /// document guards the guarantee: any piece that fails to re-assemble
+    /// aborts the export.
     /// </summary>
-    internal static List<string> BuildBpeMerges(IReadOnlyList<string> vocab, IReadOnlyList<string> pieces)
+    internal static (List<string> Merges, List<string> Products) LearnBpeMerges(IReadOnlyList<string> docs)
     {
-        var ranks = new List<string>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var piece in pieces)
+        var symbolizations = docs
+            .Select(d => new List<string>(d.Select(c => c.ToString())))
+            .ToList();
+        var merges = new List<string>();
+        var products = new List<string>();
+        while (true)
         {
-            var chars = new List<string>(piece.Select(c => c.ToString()));
-            int i = 0;
-            // No i++ after a merge — see doc.
-            while (i + 1 < chars.Count)
+            // Count adjacent pairs across all documents (frequency order, the
+            // same objective real BPE training optimizes).
+            var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+            int firstSeen = 0;
+            var orderSeen = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var syms in symbolizations)
             {
-                var entry = chars[i] + " " + chars[i + 1];
-                if (seen.Add(entry)) ranks.Add(entry);
-                chars[i] = chars[i] + chars[i + 1];
-                chars.RemoveAt(i + 1);
+                for (int i = 0; i + 1 < syms.Count; i++)
+                {
+                    var key = syms[i] + " " + syms[i + 1];
+                    counts.TryGetValue(key, out int c);
+                    counts[key] = c + 1;
+                    if (!orderSeen.ContainsKey(key)) orderSeen[key] = firstSeen;
+                    firstSeen++;
+                }
+            }
+            if (counts.Count == 0) break;   // every document is a single symbol
+
+            string best = "";
+            int bestCount = 0, bestOrder = int.MaxValue;
+            foreach (var (key, count) in counts)
+            {
+                if (count > bestCount || (count == bestCount && orderSeen[key] < bestOrder))
+                {
+                    best = key;
+                    bestCount = count;
+                    bestOrder = orderSeen[key];
+                }
+            }
+
+            var parts = best.Split(' ', 2);
+            string merged = parts[0] + parts[1];
+            merges.Add(best);
+            products.Add(merged);
+            // Merge every (non-overlapping, leftmost-first) occurrence.
+            foreach (var syms in symbolizations)
+            {
+                for (int i = 0; i + 1 < syms.Count; i++)
+                {
+                    if (syms[i] == parts[0] && syms[i + 1] == parts[1])
+                    {
+                        syms[i] = merged;
+                        syms.RemoveAt(i + 1);
+                    }
+                }
             }
         }
-        return ranks;
+
+        // Gate: greedy replay must re-assemble every document exactly.
+        var rank = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (int i = 0; i < merges.Count; i++) rank[merges[i]] = i;
+        foreach (var doc in docs)
+        {
+            if (!SimulateBpe(doc, rank, out var applied))
+                throw new InvalidOperationException(
+                    $"learned BPE merge order cannot compose the vocabulary piece '{doc}' " +
+                    "under greedy llama.cpp BPE — the exported tokenizer would fragment " +
+                    "prompts into untrained ids. " +
+                    $"applied=[{string.Join(", ", applied)}]");
+        }
+        return (merges, products);
     }
+
+    /// <summary>Greedy rank-based BPE over a piece's own characters (one
+    /// merge per round, lowest rank wins, exactly llama.cpp's loop). Returns
+    /// true when the piece re-assembles to itself; <paramref name="applied"/>
+    /// receives the merge keys in application order.</summary>
+    private static bool SimulateBpe(string piece, Dictionary<string, int> rank, out List<string> applied)
+    {
+        var syms = new List<string>(piece.Select(c => c.ToString()));
+        applied = new List<string>();
+        while (syms.Count > 1)
+        {
+            int best = int.MaxValue;
+            int bestIdx = -1;
+            for (int i = 0; i + 1 < syms.Count; i++)
+            {
+                if (rank.TryGetValue(syms[i] + " " + syms[i + 1], out int r) && r < best)
+                {
+                    best = r;
+                    bestIdx = i;
+                }
+            }
+            if (bestIdx < 0) break;
+            applied.Add(syms[bestIdx] + " " + syms[bestIdx + 1]);
+            syms[bestIdx] += syms[bestIdx + 1];
+            syms.RemoveAt(bestIdx + 1);
+        }
+        return syms.Count == 1 && syms[0] == piece;
+    }
+
+    /// <summary>How a piece's output-head row is scaled in the exported
+    /// GGUF: GForm pieces carry the full trained logit (they detokenize with
+    /// their leading space), Special pieces are squashed except &lt;eos&gt;
+    /// (the model must end replies), Bare twins are squashed away, and
+    /// Untrained bytes/intermediates get zero rows.</summary>
+    private enum OutputRowKind { Special, GForm, Bare, Untrained }
+
+    /// <summary>Output-head scale for pieces that must not win sampling
+    /// (bare twins, pad/unk/bos): small enough to sit under every trained
+    /// word, positive enough to never flip a wrong word's logit sign.</summary>
+    private const float SquashScale = 0.05f;
 
     /// <summary>GPT-2 byte-unicode encoder: UTF-8 bytes → the printable
     /// characters llama.cpp expects; spaces become Ġ (U+0120).

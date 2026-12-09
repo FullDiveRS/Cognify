@@ -1,10 +1,10 @@
 # 29 — Security
 
-> **C#:** `src/Cognify/Security/SecurityModule.cs` · **Python:** not ported · **Tests:** `CapabilityPackTests`
+> **C#:** `src/Cognify/Security/SecurityModule.cs` · **Python:** `cognify/capabilities/security.py` · **Tests:** `CapabilityPackTests` (C#) · `test_capability_packs.py` (Python)
 
 ## What it is
 
-The defensive auditor: it **audits code and logs, it never exploits anything**. Three surfaces — static code rules, password strength, log screening — each returning named findings with severities and concrete fixes. C#-only in this release (Order 18, perception band).
+The defensive auditor: it **audits code and logs, it never exploits anything**. Three surfaces — static code rules, password strength, log screening — each returning named findings with severities and concrete fixes. Available in **both twins** since the parity round (Python: `cognify/capabilities/security.py`, enabled with `MindBuilder("Sentry").enable_security()`).
 
 ## Code audit — the eleven rules
 
@@ -52,7 +52,7 @@ Console.WriteLine(Security.Audit.PasswordStrength("P@ssw0rd!").Verdict);
 
 ## Python twin
 
-**Not ported** (parity matrix in [DOCUMENTATION.md §12](../DOCUMENTATION.md)).
+Fully ported: `cognify.capabilities.security` mirrors all eleven rule ids with their regexes, severities and fixes, the 100 − 18/9/4 scoring, the leet-normalizing password report and the brute-force/repeated-error log screening (threshold 5).
 
 ## Gotchas
 

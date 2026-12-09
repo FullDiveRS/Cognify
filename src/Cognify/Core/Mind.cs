@@ -1486,6 +1486,103 @@ public sealed class Mind : IDisposable
         Cognify.Learning.HybridNextToken.Fluency(LanguageModel, NeuralLanguageModel, text);
 
     /// <summary>
+    /// Lets the mind witness a line of text without being asked anything —
+    /// identical to the Python twin's <c>observe()</c>. The stimulus runs the
+    /// full cognitive cycle (memory, emotions, learning, language
+    /// observation), but is phrased as a plain statement, so nothing treats
+    /// it as a question to answer.
+    /// </summary>
+    public MindResponse Observe(string text) => Process(new Stimulus(text, StimulusKind.Text, 0.5));
+
+    /// <summary>
+    /// A bird's-eye snapshot of the mind as plain data — the same shape as
+    /// the Python twin's <c>stats()</c>: identity, counters, capability names
+    /// and the per-module state dictionaries. Intended for dashboards,
+    /// logging and debugging; nothing here mutates the mind.
+    /// </summary>
+    public IReadOnlyDictionary<string, object?> Stats()
+    {
+        var stats = new Dictionary<string, object?>
+        {
+            ["name"] = Name,
+            ["cycles"] = CycleCount,
+            ["facts"] = Reasoning?.Knowledge.FactCount ?? 0,
+            ["memories"] = Memory is null
+                ? 0
+                : Memory.Counts.ShortTerm + Memory.Counts.LongTerm + Memory.Counts.Episodic,
+            ["goals_open"] = GoalSystem?.AllGoals().Count(g => g.Status == Cognify.Goals.GoalStatus.Active) ?? 0,
+            ["capabilities"] = Modules.Select(m => m.Name).ToList(),
+            ["personality"] = Personality is null
+                ? new Dictionary<string, double>()
+                : new Dictionary<string, double>
+                {
+                    ["openness"] = Personality.Openness,
+                    ["conscientiousness"] = Personality.Conscientiousness,
+                    ["extraversion"] = Personality.Extraversion,
+                    ["agreeableness"] = Personality.Agreeableness,
+                    ["neuroticism"] = Personality.Neuroticism,
+                },
+            ["emotions"] = EmotionalState is null
+                ? new Dictionary<string, double>()
+                : EmotionalState.Intensities.ToDictionary(
+                    kv => SnakeCase(kv.Key.ToString()), kv => Math.Round(kv.Value, 4)),
+            ["thinking"] = new Dictionary<string, object?>
+            {
+                ["enabled"] = Thinking is not null,
+                ["level"] = SnakeCase((Config.Thinking?.Level ?? ThinkingLevel.Medium).ToString()),
+                ["ceiling"] = SnakeCase((Config.Thinking?.Ceiling ?? ThinkingCeiling.Only5).ToString()),
+                ["tone"] = Config.Thinking?.Tone ?? "balanced",
+                ["thought_budget"] = Config.Thinking?.ThoughtBudget ?? 0,
+                ["level_budgets"] = new Dictionary<string, int>
+                {
+                    ["low"] = ThinkingTokensFor(ThinkingLevel.Low),
+                    ["medium"] = ThinkingTokensFor(ThinkingLevel.Medium),
+                    ["high"] = ThinkingTokensFor(ThinkingLevel.High),
+                    ["very_high"] = ThinkingTokensFor(ThinkingLevel.VeryHigh),
+                    ["max"] = ThinkingTokensFor(ThinkingLevel.Max),
+                },
+                ["automatic"] = Config.Thinking?.Automatic ?? false,
+            },
+            ["expression"] = new Dictionary<string, object?>
+            {
+                ["show_feeling_reads"] = Config.Expression?.ShowFeelingReads ?? false,
+                ["ask_follow_up_questions"] = Config.Expression?.AskFollowUpQuestions ?? true,
+                ["show_response_meta"] = Config.Expression?.ShowResponseMeta ?? false,
+                ["show_thinking"] = Config.Expression?.ShowThinking ?? false,
+            },
+        };
+        if (Learning is not null)
+        {
+            var s = Learning.Stats;
+            stats["learning"] = new Dictionary<string, object?>
+            {
+                ["total_experiences"] = s.TotalExperiences,
+                ["training_steps"] = s.TrainingSteps,
+                ["average_reward"] = Math.Round(s.AverageReward, 5),
+                ["last_loss"] = Math.Round(s.LastLoss, 5),
+                ["exploration_rate"] = Math.Round(s.ExplorationRate, 5),
+                ["neural_weight"] = Math.Round(Learning.NeuralWeight, 3),
+                ["replay_size"] = Learning.Experiences.Count,
+                ["vocabulary"] = Lexicon?.Size ?? 0,
+            };
+        }
+        return stats;
+    }
+
+    /// <summary>PascalCase → snake_case ("HighSpirits" → "high_spirits").</summary>
+    private static string SnakeCase(string name)
+    {
+        var builder = new System.Text.StringBuilder(name.Length + 4);
+        for (int i = 0; i < name.Length; i++)
+        {
+            char c = name[i];
+            if (char.IsUpper(c) && i > 0) builder.Append('_');
+            builder.Append(char.ToLowerInvariant(c));
+        }
+        return builder.ToString();
+    }
+
+    /// <summary>
     /// Explicitly trains the mind's neural (transformer) language model on
     /// everything she has observed so far. The model also trains itself
     /// lazily during conversation; this is the deep pass — more epochs, full

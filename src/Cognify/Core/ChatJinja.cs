@@ -116,8 +116,14 @@ public static class ChatJinja
     /// tools branch (minds without the tools capability get a template that
     /// cannot even express tools).</summary>
     public static string CognifyChatTemplate(string? manifestJson = null,
-        bool thinkingEnabled = false, bool toolsBlock = true)
+        bool thinkingEnabled = false, bool toolsBlock = true,
+        bool wordTokenizerMode = true)
     {
+        // Word-tokenizer minds never saw punctuation: Tokenize() replaces
+        // every non-alphanumeric character with a space, so training consumed
+        // "user hello" — the ":" the template renders must not exist there,
+        // or llama.cpp turns it into untrained vocab fragments.
+        var sep = wordTokenizerMode ? " " : ": ";
         var sb = new StringBuilder();
         if (manifestJson is not null)
         {
@@ -128,13 +134,23 @@ public static class ChatJinja
                 .Append("' %}").Append(toolsBlock ? "\n" : "");
         }
         if (toolsBlock)
-            sb.Append("{%- if tools %}tools: {{ tools | tojson }}\n{% endif %}");
-        sb.Append("{% for m in messages %}{{ m['role'] }}: {{ m['content'] }}\n{% endfor %}");
+            sb.Append("{%- if tools %}tools").Append(wordTokenizerMode ? " " : ": ")
+              .Append("{{ tools | tojson }}<eos>{% endif %}");
+        // History turns are joined with the literal EOS token text, not a
+        // newline: TransformerLM's training stream separates every observed
+        // line with EosId, so the rendered prompt must carry the same
+        // boundary — a plain "\n" join produces a multi-turn context the
+        // exported model has never seen (it answers EOS-empty in llama.cpp).
+        sb.Append("{% for m in messages %}{{ m['role'] }}").Append(sep)
+          .Append("{{ m['content'] }}<eos>{% endfor %}");
         if (thinkingEnabled)
-            sb.Append("{%- if enable_thinking is defined and not enable_thinking %}" +
-                      "assistant:{% else %}assistant: thought:{% endif %}");
+            sb.Append(wordTokenizerMode
+                ? "{%- if enable_thinking is defined and not enable_thinking %}" +
+                  "assistant{% else %}assistant thought{% endif %}"
+                : "{%- if enable_thinking is defined and not enable_thinking %}" +
+                  "assistant:{% else %}assistant: thought:{% endif %}");
         else
-            sb.Append("assistant:");
+            sb.Append(wordTokenizerMode ? "assistant" : "assistant:");
         return sb.ToString();
     }
 

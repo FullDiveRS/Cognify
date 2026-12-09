@@ -1,10 +1,10 @@
 # 15 — Model workshop (ModelLab) — C#
 
-> **C#:** `src/Cognify/Learning/ModelLab.cs` · **Python:** not ported yet · **Tests:** `WeightIOTests` (workshop coverage)
+> **C#:** `src/Cognify/Learning/ModelLab.cs` · **Python:** `cognify/learning/model_lab.py` · **Tests:** `WeightIOTests` (C#) · `test_weight_lab.py` (Python)
 
 ## What it is
 
-The workbench for training, extending and checkpointing a transformer **outside the Mind**: full training passes, gentle fine-tuning, feature heads grafted onto frozen embeddings, per-byte inference biases, and one-file checkpoints that restore their own architecture. **C#-only in this release** — the Python twin has not ported the workshop (see the parity matrix in [DOCUMENTATION.md §12](../DOCUMENTATION.md)).
+The workbench for training, extending and checkpointing a transformer **outside the Mind**: full training passes, gentle fine-tuning, feature heads grafted onto frozen embeddings, per-byte inference biases, and one-file checkpoints that restore their own architecture. Available in **both twins** since the parity round (Python: `cognify/learning/model_lab.py`).
 
 ## Training and fine-tuning
 
@@ -40,7 +40,7 @@ lab.Checkpoint("sentiment-lab.coglab.json");
 
 ## Python twin
 
-**Not ported.** The Python transformer exposes `export_tensors`, `to_dict`/`load_dict` for weights, but there is no ModelLab, no feature heads, no `.coglab` checkpoints, no byte-weight tables.
+Fully ported: `cognify.learning.model_lab` mirrors `ModelLab`/`FeatureHead`/`FineTuneReport` end to end (tests: `tests/test_weight_lab.py`). The Py transformer gained `set_byte_weights`/`byte_weights` and `apply_tensors` in the same round — the two halves the workshop needs. Checkpoints restore their own architecture on the Python side too (a mismatched lab rebuilds the model from the checkpoint's config).
 
 ## Gotchas
 

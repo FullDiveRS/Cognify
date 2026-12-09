@@ -34,6 +34,12 @@ public static class ChatTemplateGenerator
     public static string Generate(Mind mind, string? manifestJson = null)
     {
         bool thinking = mind.Thinking?.Enabled == true;
+        // The template must mirror what the model actually trained on: a
+        // word-tokenizer mind consumed punctuation-stripped text, so its
+        // format core is "role content" — the byte-level tokenizer kept raw
+        // text, colons included.
+        bool wordMode = mind.NeuralLanguageModel.Config.Tokenizer
+            == Cognify.Learning.ModelTokenizer.Word;
         var capabilities = mind.Modules.Select(m => m.Name)
             .OrderBy(n => n, StringComparer.Ordinal).ToList();
         var toolNames = mind.Tools?.Registry.All().Select(t => t.Name)
@@ -53,7 +59,7 @@ public static class ChatTemplateGenerator
         comment.Append(" | description=").Append(Sanitize(description));
         comment.Append(" -#}");   // strips the source newline: renders clean
         return comment + "\n" +
-               ChatJinja.CognifyChatTemplate(manifestJson, thinking, hasTools);
+               ChatJinja.CognifyChatTemplate(manifestJson, thinking, hasTools, wordMode);
     }
 
     /// <summary>Jinja comments end at the first <c>#}</c> — keep template
@@ -71,11 +77,12 @@ public static class ChatTemplateGenerator
     /// before it is written into a GGUF — a manifest <c>set</c> or provenance
     /// comment that leaks into the render, or a broken tools/thinking branch,
     /// aborts the export.</summary>
-    public static void VerifyExportedTemplate(string template, bool thinkingEnabled)
+    public static void VerifyExportedTemplate(string template, bool thinkingEnabled,
+        bool wordTokenizerMode = true)
     {
         var expected = thinkingEnabled
-            ? "user: hello\nassistant: thought:"
-            : "user: hello\nassistant:";
+            ? (wordTokenizerMode ? "user hello<eos>assistant thought" : "user: hello<eos>assistant: thought:")
+            : (wordTokenizerMode ? "user hello<eos>assistant" : "user: hello<eos>assistant:");
         var rendered = ChatJinja.Render(template,
             new Dictionary<string, object?>(StringComparer.Ordinal)
             {
