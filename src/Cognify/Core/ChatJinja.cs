@@ -110,14 +110,23 @@ public static class ChatJinja
     /// capability-manifest <c>set</c> (renders nothing; extractable from
     /// llama-server's GET /props), an optional OpenAI-style tools block,
     /// <c>role: content</c> lines, and the assistant cue — which honors
-    /// Qwen3's <c>enable_thinking</c> kwarg when the mind thinks.
+    /// Qwen3's <c>enable_thinking</c> kwarg and Unsloth Studio's
+    /// <c>reasoning_effort</c> selector when the mind thinks (the cue's
+    /// template text contains both trigger strings; with no variables the
+    /// render is unchanged).
     /// <paramref name="manifestJson"/> = null (the runtime default) omits
     /// the manifest line; <paramref name="toolsBlock"/>=false drops the
     /// tools branch (minds without the tools capability get a template that
     /// cannot even express tools).</summary>
     public static string CognifyChatTemplate(string? manifestJson = null,
-        bool thinkingEnabled = false, bool toolsBlock = true)
+        bool thinkingEnabled = false, bool toolsBlock = true,
+        bool wordTokenizerMode = true)
     {
+        // Word-tokenizer minds never saw punctuation: Tokenize() replaces
+        // every non-alphanumeric character with a space, so training consumed
+        // "user hello" — the ":" the template renders must not exist there,
+        // or llama.cpp turns it into untrained vocab fragments.
+        var sep = wordTokenizerMode ? " " : ": ";
         var sb = new StringBuilder();
         if (manifestJson is not null)
         {
@@ -128,13 +137,48 @@ public static class ChatJinja
                 .Append("' %}").Append(toolsBlock ? "\n" : "");
         }
         if (toolsBlock)
-            sb.Append("{%- if tools %}tools: {{ tools | tojson }}\n{% endif %}");
-        sb.Append("{% for m in messages %}{{ m['role'] }}: {{ m['content'] }}\n{% endfor %}");
+            sb.Append("{%- if tools %}tools").Append(wordTokenizerMode ? " " : ": ")
+              .Append("{{ tools | tojson }}<eos>{% endif %}");
+        // History turns are joined with the literal EOS token text, not a
+        // newline: TransformerLM's training stream separates every observed
+        // line with EosId, so the rendered prompt must carry the same
+        // boundary — a plain "\n" join produces a multi-turn context the
+        // exported model has never seen (it answers EOS-empty in llama.cpp).
+        sb.Append("{% for m in messages %}{{ m['role'] }}").Append(sep)
+          .Append("{{ m['content'] }}<eos>{% endfor %}");
         if (thinkingEnabled)
-            sb.Append("{%- if enable_thinking is defined and not enable_thinking %}" +
-                      "assistant:{% else %}assistant: thought:{% endif %}");
+        {
+            // The thinking cue carries BOTH strings Unsloth Studio scans for:
+            // "enable_thinking" (Qwen3-style on/off kwarg) and
+            // "reasoning_effort" (the effort selector). With no extra
+            // variables both renders stay byte-identical to the plain cue —
+            // every branch tests `is defined` before emitting anything. When
+            // a client passes reasoning_effort, the effort line renders
+            // BEFORE the cue and joins with the <eos> boundary — the same
+            // line separator the training stream uses, so the model only
+            // honors it if dialogue arcs with that effort level were
+            // observed during training (see EffortTrainingLines.GenerateArcs;
+            // frozen weights cannot grow vocabulary at export time).
+            //
+            // The word-mode cue ends with the <think> marker: ObserveDialogue
+            // trains the arc "assistant thought<think> … </think> answer", and
+            // llama.cpp keeps generating past EOS while the thinking tag is
+            // open (Qwen3's forced-open rule), so the reply reaches the
+            // ANSWER instead of stopping inside the thought. Byte-mode minds
+            // carry the plain cue — their pieces are raw text and their
+            // corpora have no think markers.
+            sb.Append(wordTokenizerMode
+                ? "{%- if enable_thinking is defined and not enable_thinking %}" +
+                  "assistant{% else %}{% if reasoning_effort is defined %}" +
+                  "effort {{ reasoning_effort }}<eos>{% endif %}" +
+                  "assistant thought<think>{% endif %}"
+                : "{%- if enable_thinking is defined and not enable_thinking %}" +
+                  "assistant:{% else %}{% if reasoning_effort is defined %}" +
+                  "effort: {{ reasoning_effort }}<eos>{% endif %}" +
+                  "assistant: thought:{% endif %}");
+        }
         else
-            sb.Append("assistant:");
+            sb.Append(wordTokenizerMode ? "assistant" : "assistant:");
         return sb.ToString();
     }
 

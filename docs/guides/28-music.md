@@ -1,10 +1,10 @@
 # 28 — Music
 
-> **C#:** `src/Cognify/Music/MusicModule.cs` · **Python:** partial — prompt-driven WAV melodies in `cognify/capabilities/media.py` (`melody_from_prompt` / `synth_melody`) · **Tests:** `CapabilityPackTests` (+ `test_media.py`)
+> **C#:** `src/Cognify/Music/MusicModule.cs` · **Python:** `cognify/capabilities/music.py` · **Tests:** `CapabilityPackTests` (C#) · `test_capability_packs.py` (Python)
 
 ## What it is
 
-A composer: five moods, a song structure, layered voices, and **real playable output** — 16-bit WAV and a Type-1 Standard MIDI File that loads into any DAW. Deterministic per seed. C#-only as a pack (Order 61, action band — it produces assets); Python synthesizes prompt-driven WAV melodies through the media capability instead.
+A composer: five moods, a song structure, layered voices, and **real playable output** — 16-bit WAV and a Type-1 Standard MIDI File that loads into any DAW. Deterministic per seed. Available in **both twins** since the parity round (Python: `cognify/capabilities/music.py`, enabled with `MindBuilder("Melody").enable_music()`); the media capability's prompt-driven WAV melodies remain as before.
 
 ## Composition
 
@@ -32,7 +32,7 @@ Console.WriteLine(reply.Content);
 
 ## Python twin
 
-**Partial.** The media capability parses musical prompts ("sing", "melody for …") and synthesizes WAV melodies with envelopes at 22050 Hz — but the structured multi-section composition, MIDI export and per-seed determinism contract are C#-only so far (parity matrix in [DOCUMENTATION.md §12](../DOCUMENTATION.md)).
+Fully ported: `cognify.capabilities.music` mirrors the five moods (same scale/chord/progression/tempo tables), the intro/verse/chorus/outro structure, chord-tone melody + bass + arpeggio voices, 16-bit 22050 Hz WAV rendering and the Type-1 MIDI export (chunk headers little-endian byte-for-byte like the C# build — the twins' tests walk them the same way). Same seed, same song, on both sides.
 
 ## Gotchas
 

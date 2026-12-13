@@ -31,17 +31,17 @@ The builder is the only supported way to construct a mind. It is **opt-in**: the
 | `.WithSelfImprovement()` | `.with_self_improvement()` | implied feedback loop ([10](10-self-improvement.md)) |
 | `.WithTransformer(cfg?)` | `.with_transformer()` | the neural LM ([13](13-transformer.md)) |
 | `.WithPersistence(path, autoSaveEveryCycles = 0)` | — | SQLite store ([32](32-persistence.md)) |
-| `.WithCodingAgent(cfg?)` | — | PLAN→DRAFT→AUDIT→REVISE→VERIFY ([26](26-coding-agent.md)) — C#-only |
-| `.WithDataAnalytics(cfg?)` | — | CSV insight ([27](27-data-analytics.md)) — C#-only |
-| `.WithMusic(cfg?)` | — | composition ([28](28-music.md)) — C#-only (Py has WAV melodies via media) |
-| `.WithSecurity(cfg?)` | — | defensive audits ([29](29-security.md)) — C#-only |
-| `.WithTranslation(cfg?)` | — | translation pack ([22](22-translation-pack.md)) — C#-only |
+| `.WithCodingAgent(cfg?)` | `.enable_coding_agent()` | PLAN→DRAFT→AUDIT→REVISE→VERIFY ([26](26-coding-agent.md)) |
+| `.WithDataAnalytics(cfg?)` | `.enable_data_analytics()` | CSV insight ([27](27-data-analytics.md)) |
+| `.WithMusic(cfg?)` | `.enable_music()` | composition ([28](28-music.md)) |
+| `.WithSecurity(cfg?)` | `.enable_security()` | defensive audits ([29](29-security.md)) |
+| `.WithTranslation(cfg?)` | `.enable_translation()` | translation pack ([22](22-translation-pack.md)) |
 | `.WithModule(module)` | `.with_module(module)` | any custom `ICognitiveModule` |
 | `.WithAllModules()` | `.with_preset(...)` | everything except web/persistence (19 capabilities) / Python named presets |
 | `.Without("name", …)` | — | bulk-disable by capability name |
 | `MindBuilder.Restore(path)` | `MindBuilder.restore(path)` | rebuild a mind from a snapshot (restores with all modules, then applies) |
 
-Unknown capability names passed to `Without`/`WithAllModules` filters throw `MindConfigurationException` listing the 19 known names.
+Unknown capability names passed to `Without`/`WithAllModules` filters throw `MindConfigurationException` listing the known names (19 capabilities in each twin).
 
 ## Effort ladders
 

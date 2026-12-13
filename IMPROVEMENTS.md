@@ -201,3 +201,104 @@ One guide per feature, written from a fresh file:line-verified source sweep (thr
 - **Infrastructure**: 31 export (archive vs runnable GGUF, metadata keys, safetensors sharding, ChatJinja), 32 persistence (the snapshot, 19 SQLite tables, restore semantics), 33 CLI & demos (both demos' slash commands, shipped corpora).
 
 Each guide ends with an explicit Python-twin status and a Gotchas list; the index links from DOCUMENTATION.md's intro. CognifyPy carries the identical set (`docs/guides/`).
+
+## Round 8: full feature parity (C# ↔ CognifyPy)
+
+The user asked for parity both ways. Everything C# had that Python lacked is now ported, and everything Python had that C# lacked is now added — with mirrored tests on both sides.
+
+**Added to Cognify (C#):**
+- `Mind.Observe(text)` — the Python twin's `observe()`: runs the full cycle on a plain statement (salience 0.5) without demanding a question.
+- `Mind.Stats()` — the Python twin's `stats()`: the mind as a plain dictionary (`name/cycles/facts/memories/goals_open/capabilities/personality/emotions/thinking/expression/learning?`), emotion keys snake_case (`high_spirits`) for twin parity.
+- Two new built-in tools ported from Python: **random number** (dice/coin/range, inverted bounds still roll) and **unit convert** (km↔mi, kg↔lb, C↔F via `UnitSniffer`; unknown pairs fail honestly). `BuiltinTools.RegisterAll` now registers five local tools; `ToolModule.ExtractArguments` grew `low/high`/`conversion` cases.
+
+**Ported to CognifyPy (from the C# sources, line-faithful):**
+- **Security pack** (`cognify/capabilities/security.py`): all eleven rule ids with their regexes/severities/fixes, the 100 − 18/9/4 score, leet-normalizing password strength, brute-force/repeated-error log screening.
+- **Coding agent pack** (`cognify/capabilities/coding_agent.py`): PLAN→DRAFT→AUDIT→REVISE→VERIFY with the string-aware audit rules — and it owns the REAL VERIFY gate (`compile()`), which the C# side already deferred to the twin.
+- **Data analytics pack** (`cognify/capabilities/data_analytics.py`): delimiter sniffing, RFC-4180 cells, per-column stats, Pearson, least-squares regression with r², z-score outliers, frequency-keyed summarizer.
+- **Translation pack** (`cognify/capabilities/translation.py`): the 16-phrase × ES/FR/DE/ZH phrasebook, 20-entry word dictionary, coverage reporting, `StreamTranslator`, and the DTW `SpeechRecognizer` (energy + ZCR + 8 log-spaced Goertzel bins, energy-VAD, band-constrained DTW, threshold 0.55).
+- **Music pack** (`cognify/capabilities/music.py`): five moods, intro/verse/chorus/outro, chord-tone melody + bass + arpeggio, 16-bit 22050 Hz WAV and Type-1 MIDI (chunk headers little-endian byte-for-byte like the C# build — both tests walk them identically).
+- **Model workshop** (`cognify/learning/model_lab.py`): `ModelLab`/`FeatureHead`/`FineTuneReport` — train, fine-tune (lr×scale, early stop), feature heads over frozen mean embeddings, byte-weight tables, one-file checkpoints that restore their own architecture.
+- **Weight I/O** (`cognify/learning/weight_io.py`): `SafetensorsReader` (F64/F32/F16/BF16/ints/BOOL), `NumpyIo` (.npy v1/v2/v3, C/Fortran, both endiannesses; .npz), `GgufWeights` (F32/F16/Q8_0), byte-addressable `WeightStore` (`.cogw`), `ByteWeightTable`, `ExternalWeightTranslator` (GPT-2/Llama aliases, fused-QKV split, vocab reconciliation), `WeightBridge`.
+- Transformer gained `set_byte_weights`/`byte_weights` (byte-level-only, prediction/generation-only bias, persisted in snapshots) and `apply_tensors` (shape-checked write, embedding reconcile, Adam reset) — the two halves the workshop and bridge need.
+- Mind conveniences: `mind.see(description, data=…)` / `mind.hear(content, data=…)` (real pixel/waveform analysis when bytes are given, plain-text registration otherwise) and `mind.explore_web(url)` (single-page reader, scheme-less urls).
+
+**Composer parity fix:** a headline capability percept now wins the reply like a C# module response (first-module-wins) — `composer.headline_percept()` counts as a confident answer, and the impulse path yields to it. Previously the style learner could bury a capability's answer under a curious/emotional candidate.
+
+**Wiring:** builder grew `enable_coding_agent/enable_data_analytics/enable_security/enable_translation/enable_music`; `with_all_modules()` now enables all twelve capabilities (matching C# `WithAllModules`); `_HEADLINE_ORDER` gained the five new pack names.
+
+**Tests:** C# 791/791 green (new: Observe/Stats/random/unit-convert, both direct and through the cycle). Python: 25 capability-pack tests + 16 weight/lab tests added (`tests/test_capability_packs.py`, `tests/test_weight_lab.py`), every assertion mirroring its C# counterpart; the pre-existing suite stayed green.
+
+**Unsloth Studio detection round (C# `fa81265`+):** the exported chat
+template now carries BOTH Studio trigger strings — `enable_thinking` and
+`reasoning_effort` — in the thinking cue (word mode: `effort low<eos>assistant
+thought`; byte mode: `effort: low<eos>assistant: thought:`; byte-identical
+with no variables; the effort line never appears with
+`enable_thinking=false`). The embedded manifest clamps the reasoning
+ladder/level into the thinking ladder so Studio's quoted-level scan returns
+exactly `EffortLevels(ThinkingCeiling)` for Only1..Only5 (KV keys keep the
+true reasoning ceiling). `ChatTemplateGenerator.VerifyExportedTemplate`
+self-verifies the effort renders and the off render at export time.
+`EffortTrainingLines.Generate()` emits the `effort <level>` ↔
+`thought-length` training pairs the cue needs in-vocabulary. New
+`scripts/check_unsloth_detection.py` reimplements Studio's scan over any
+exported GGUF (gguf-py when installed, built-in parser otherwise) and exits
+non-zero on a thinking mind without `enable_thinking_effort` — the pre-fix
+Fino GGUF fails it, the re-export passes. C# suite: 799/799 (8 new
+detection tests: triggers, scan-per-ceiling with a reasoning-leak attempt,
+non-thinking mind, training-line pairing).
+
+**Honest limits:** effort levels change prompt text only (frozen weights, no
+runtime thinking loop); the words must be trained in (EffortTrainingLines);
+`assistant thought` is plain text, not a `<think>` block; runtime-only
+capabilities stay invisible to Studio.
+
+**Think-protocol export round (C# `8d5177f`+):** the dialogue→llama.cpp path
+got four root-cause fixes, each found by measuring, not guessing.
+
+1. **Role prefixes in training.** `ObserveDialogue` fragments previously
+   encoded the bare user text ("hello"), while the exported template renders
+   `user hello<eos>…` — the deployed prompt literally began with a token the
+   model had never seen in position. The fragment now carries the `user `
+   prefix (mirrored in Python). Found because "user" was absent from an
+   arcs-only vocabulary.
+2. **Think markers are GGUF specials.** As normal BPE pieces, llama.cpp's
+   GPT-2 pre-tokenizer shredded `<think>` into untrained byte fragments
+   (ids in the zero-embedding region); the served model produced noise. The
+   word-mode export now emits the six word-mode specials (pad/unk/bos/eos/
+   think/think-end) as SINGLE pieces — llama.cpp matches specials by exact
+   string before the pre-tokenizer — with the trained embedding rows and
+   full output-head rows on the think markers.
+3. **`</think>` must be NORMAL-typed, not CONTROL.** Measured at the
+   thought-close decision: `</think>` was the model's top-1 token (~0.77
+   probability) yet never generated — llama.cpp's sampler refuses to emit
+   CONTROL tokens. Prompts never contain `</think>` in the think protocol
+   (only `<think>`, which stays CONTROL for input matching), so typing the
+   close marker NORMAL costs nothing on input and unlocks generation;
+   detokenization and the reasoning parser work on the literal text either
+   way.
+4. **Deterministic thoughts + guaranteed think-open window.** The cycled
+   thought pool made every phrase transition ambiguous (sometimes another
+   phrase, sometimes the close marker) — the model read that as "keep
+   talking" and never closed. Effort thoughts are now the FIRST (i+1) pool
+   phrases in fixed order (pool phrases shortened to 4 words), and
+   `ComputeArcBoundaries` also guarantees the think-open boundary
+   (`<think>` → the thought's first word) a full-length window each epoch,
+   while user-less think-close windows (arcs longer than the context, which
+   teach the answer marginally and drown the discriminating signal) are
+   skipped.
+
+Also fixed: `Score()` crashed scoring the first token of a text (empty
+window → `logits[-1]`); scoring now starts at the second token, matching the
+evaluator's pair semantics. The two previously-skipped dialogue-arc tests are
+un-skipped and pass; **C# suite 807/807 green**. The Python mirror carries
+every change (`cognify/learning/transformer.py`,
+`cognify/core/effort_training.py`, `cognify/export/exporter.py`).
+
+**Honest limits:** the exported model still needs enough training epochs for
+the bridge to beat the marginal answers (the arc tests needed ~150 at Dim
+32/Layers 2; the workshop now trains a fixed 150-epoch budget with boundary
+copies 3 — prose held-out validation stalls long before the dialogue
+protocol converges, and restore-best on prose-only would roll back to a
+pre-arc epoch, so the export workshop deliberately trains fixed-budget and
+reports the curve; early stopping itself stays a library feature,
+validation-split + patience + restore-best, covered by ChatTrainingTests).

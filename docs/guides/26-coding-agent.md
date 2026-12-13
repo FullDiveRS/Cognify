@@ -1,10 +1,10 @@
 # 26 — Coding agent
 
-> **C#:** `src/Cognify/CodingAgent/CodingAgentModule.cs` · **Python:** not ported (the analyzer/scaffold half lives in Python's code capability, [25 — Code](25-code.md)) · **Tests:** `CapabilityPackTests`
+> **C#:** `src/Cognify/CodingAgent/CodingAgentModule.cs` · **Python:** `cognify/capabilities/coding_agent.py` · **Tests:** `CapabilityPackTests` (C#) · `test_capability_packs.py` (Python)
 
 ## What it is
 
-A self-contained code-writing pipeline: **PLAN → DRAFT → AUDIT → REVISE → VERIFY**. A request like *"write a python class for a robot"* is recognized automatically and run through the five stages, each recorded in a trace the mind can show. Part of the capability packs — **C#-only** in this release (Order 16, perception band, right after code at 46's sibling band).
+A self-contained code-writing pipeline: **PLAN → DRAFT → AUDIT → REVISE → VERIFY**. A request like *"write a python class for a robot"* is recognized automatically and run through the five stages, each recorded in a trace the mind can show. Part of the capability packs — available in **both twins** since the parity round (Python: `cognify/capabilities/coding_agent.py`, enabled with `MindBuilder("Dev").enable_coding_agent()`).
 
 ## The five stages
 
@@ -12,7 +12,7 @@ A self-contained code-writing pipeline: **PLAN → DRAFT → AUDIT → REVISE �
 2. **DRAFT** — `DraftCode` emits a clean scaffold for the language+task pair (doc comments, `__init__`/constructor, a `run`/`Main` entry).
 3. **AUDIT** — `AuditCode` runs the static checks, each finding carrying severity, line, message and a concrete `FixHint`: string/comment-aware bracket balance, debug prints left in, TODO/FIXME/XXX/HACK markers, shadowing of Python builtins (`def list(…)`), tab indentation, trailing whitespace, lines beyond `CodingAgentOptions.LongLineLimit` (default 100), missing docstrings. Findings are severity-ranked and deduplicated: `AuditFinding(Severity, Line, Message, FixHint)`.
 4. **REVISE** — `ReviseCode` applies the safe repairs mechanically — strips trailing whitespace, converts tabs to spaces, adds a docstring stub — and returns the new source plus exactly what it applied.
-5. **VERIFY** — a Python compile gate: `VerifyPython` currently returns null in the C# build (the gate is delegated to the CognifyPy twin, which owns Python execution), so VERIFY today only lowers confidence (0.85 → 0.5) when a review stage fails; the four earlier stages carry the pipeline.
+5. **VERIFY** — a Python compile gate. In CognifyPy the gate is real: `verify_python` runs `compile()` and reports the line and message of any syntax error (confidence 0.85 → 0.5 on failure). In C# `VerifyPython` returns null — the gate is deliberately delegated to the CognifyPy twin, which owns Python execution.
 
 ## What comes back
 
@@ -30,7 +30,7 @@ Console.WriteLine(reply.Content);
 
 ## Python twin
 
-**Pack not ported.** Python's `code` capability already provides language detection, scaffolds and the string-aware analyzer — the missing piece is the five-stage agent loop with audit/revise/verify bookkeeping (parity matrix in [DOCUMENTATION.md §12](../DOCUMENTATION.md)).
+Fully ported: `cognify.capabilities.coding_agent` mirrors all five stages, the audit rules (string-aware bracket balance, debug prints, TODO/FIXME/XXX/HACK markers, builtin shadowing, tab indentation, trailing whitespace, long lines, missing docstrings), the mechanical revision pass — and it owns the real VERIFY gate (`compile()`), which the C# side defers here by design.
 
 ## Gotchas
 

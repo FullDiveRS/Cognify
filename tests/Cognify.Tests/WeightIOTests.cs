@@ -288,7 +288,10 @@ public class ModelLabTests
     public void Train_ExistingModel_Learns()
     {
         var lab = new ModelLab();
-        var report = lab.Train(Texts, TransformerTrainOptions.For(4));
+        // 24 epochs: the honest left-aligned window loss has no trivial
+        // pad-position component anymore, so a toy corpus needs a real run
+        // before the loss trend beats the single-batch noise of InitialLoss.
+        var report = lab.Train(Texts, TransformerTrainOptions.For(24));
         Assert.True(report.FinalLoss < report.InitialLoss);
         Assert.True(report.Epochs >= 1);
     }

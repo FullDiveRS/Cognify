@@ -34,6 +34,12 @@ public static class ChatTemplateGenerator
     public static string Generate(Mind mind, string? manifestJson = null)
     {
         bool thinking = mind.Thinking?.Enabled == true;
+        // The template must mirror what the model actually trained on: a
+        // word-tokenizer mind consumed punctuation-stripped text, so its
+        // format core is "role content" — the byte-level tokenizer kept raw
+        // text, colons included.
+        bool wordMode = mind.NeuralLanguageModel.Config.Tokenizer
+            == Cognify.Learning.ModelTokenizer.Word;
         var capabilities = mind.Modules.Select(m => m.Name)
             .OrderBy(n => n, StringComparer.Ordinal).ToList();
         var toolNames = mind.Tools?.Registry.All().Select(t => t.Name)
@@ -53,7 +59,7 @@ public static class ChatTemplateGenerator
         comment.Append(" | description=").Append(Sanitize(description));
         comment.Append(" -#}");   // strips the source newline: renders clean
         return comment + "\n" +
-               ChatJinja.CognifyChatTemplate(manifestJson, thinking, hasTools);
+               ChatJinja.CognifyChatTemplate(manifestJson, thinking, hasTools, wordMode);
     }
 
     /// <summary>Jinja comments end at the first <c>#}</c> — keep template
@@ -70,12 +76,23 @@ public static class ChatTemplateGenerator
     /// render the mind's own format through the built-in engine byte-exactly
     /// before it is written into a GGUF — a manifest <c>set</c> or provenance
     /// comment that leaks into the render, or a broken tools/thinking branch,
-    /// aborts the export.</summary>
-    public static void VerifyExportedTemplate(string template, bool thinkingEnabled)
+    /// aborts the export. Thinking-enabled templates are additionally
+    /// rendered with every <c>reasoning_effort</c> level (the cue must emit
+    /// the effort line before itself, then the cue with the think-open
+    /// marker llama.cpp needs to keep generating until the answer) and with
+    /// <c>enable_thinking=false</c> (the plain cue, no effort line, no think
+    /// marker) — the same triggers Unsloth Studio's template scan keys on.
+    /// Word-mode minds end the cue with <c>&lt;think&gt;</c> — the marker
+    /// ObserveDialogue trains as a vocabulary token; byte-mode minds keep
+    /// the colon-less plain cue.</summary>
+    public static void VerifyExportedTemplate(string template, bool thinkingEnabled,
+        bool wordTokenizerMode = true)
     {
+        var thinkMark = wordTokenizerMode ? "<think>" : "";
         var expected = thinkingEnabled
-            ? "user: hello\nassistant: thought:"
-            : "user: hello\nassistant:";
+            ? (wordTokenizerMode ? "user hello<eos>assistant thought" + thinkMark
+                                 : "user: hello<eos>assistant: thought:")
+            : (wordTokenizerMode ? "user hello<eos>assistant" : "user: hello<eos>assistant:");
         var rendered = ChatJinja.Render(template,
             new Dictionary<string, object?>(StringComparer.Ordinal)
             {
@@ -92,5 +109,65 @@ public static class ChatTemplateGenerator
             throw new JinjaException(
                 "generated chat template failed export self-verification: " +
                 $"expected {expected}, got {rendered}");
+
+        if (!thinkingEnabled) return;
+        // The effort selector: every level the ladder can name renders the
+        // effort line ahead of the cue (both Studio trigger strings fire).
+        foreach (var level in EffortScaleLevels)
+        {
+            var withEffort = ChatJinja.Render(template,
+                new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["messages"] = new List<object?>
+                    {
+                        new Dictionary<string, object?>(StringComparer.Ordinal)
+                        {
+                            ["role"] = "user",
+                            ["content"] = "hello",
+                        },
+                    },
+                    ["reasoning_effort"] = level,
+                });
+            var expectedEffort = wordTokenizerMode
+                ? $"user hello<eos>effort {level}<eos>assistant thought{thinkMark}"
+                : $"user: hello<eos>effort: {level}<eos>assistant: thought:";
+            if (withEffort != expectedEffort)
+                throw new JinjaException(
+                    "generated chat template failed effort self-verification: " +
+                    $"expected {expectedEffort}, got {withEffort}");
+        }
+        // The Qwen3-style off switch: the PLAIN cue (no "thought"), and the
+        // effort line must NOT appear even when a client also passes
+        // reasoning_effort.
+        var expectedOff = wordTokenizerMode ? "user hello<eos>assistant" : "user: hello<eos>assistant:";
+        var off = ChatJinja.Render(template,
+            new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["messages"] = new List<object?>
+                {
+                    new Dictionary<string, object?>(StringComparer.Ordinal)
+                    {
+                        ["role"] = "user",
+                        ["content"] = "hello",
+                    },
+                },
+                ["enable_thinking"] = false,
+                ["reasoning_effort"] = "max",
+            });
+        if (off != expectedOff)
+            throw new JinjaException(
+                "generated chat template failed enable_thinking=false " +
+                $"self-verification: expected {expectedOff}, got {off}");
+        if (off.Contains("effort", StringComparison.Ordinal))
+            throw new JinjaException(
+                "generated chat template leaked an effort line with " +
+                $"enable_thinking=false: {off}");
     }
+
+    /// <summary>The effort rungs the exported cue can name — the canonical
+    /// llama.cpp / Unsloth scale minus <c>none</c> (Cognify never emits
+    /// <c>minimal</c> as a thinking level, but the cue echoes any string a
+    /// client passes, so verification covers the full rung set).</summary>
+    public static IReadOnlyList<string> EffortScaleLevels { get; } =
+        new[] { "low", "medium", "high", "xhigh", "max" };
 }

@@ -192,6 +192,8 @@ Deliberation generates candidate responses in seven styles (informative, empathe
 
 **Automatic thinking + the standalone resolver.** `WithThinking(t => t.Auto())` (Python: `with_thinking(automatic=True)`) lets the mind pick its effort per turn — questions, why/how probes, long inputs, novel ground, emotional surges and epistemic gaps raise the level, always clamped by the ceiling and recorded in the chain ("Automatic: chose to think at High"). With a ceiling set, the resolver only picks the LEVEL — the chosen level's own budget follows. Hosts that reason outside the loop call the deterministic resolver directly: `ThinkingAuto.Choose(text, hasDirectAnswer, recalledCount, emotionIntensity, epistemicGap, ceiling)` (Python: `cognify.thinking.thinking_auto.choose(...)`).
 
+**Training the think protocol for export.** The exported GGUF carries a chat template that ends its thinking cue with a literal `<think>` (llama.cpp's reasoning protocol), so a served model needs the whole turn structure — user turn, effort line, cue, thought, `</think>`, answer — inside its weights. `EffortTrainingLines.GenerateArcs()` + `mind.ObserveDialogue(user, thought, answer, effort)` (Python: `effort_training.generate_arcs()` + `mind.observe_dialogue(...)`) train exactly that as contiguous fragments, with the `user ` role prefix the template renders and the think markers as word-mode tokens; the think-close boundary windows teach the answer bridge past `</think>`. Train to convergence before exporting (~150 epochs, `BoundaryWindowCopies = 3` — the workshop `scripts/fino_train` is a working recipe) and the served model streams its thought into `reasoning_content` and the reply into `content`, with `reasoning_effort` stretching the thought. See the documentation's export section for the specifics (single-piece think specials; `</think>` typed normal so the sampler may emit it).
+
 **Conversation understanding.** `ConversationTracker` (C# `Cognify.Core`, Python `cognify.core.conversation`) is the mind's running understanding of the chat: feed each turn with `tracker.Observe(mind, userText, replyText, cycle)` / `tracker.observe(mind, user_text, reply_text, cycle)`; read `Topics` / `PendingQuestions` / `Familiarity` / `Summary()` (`topics` / `pending_questions` / `familiarity` / `summary()`). Unanswered user questions are kept as open threads (max 3, fading after 8 cycles); every 6th turn the recurring topics land in long-term memory so the understanding survives save/reload.
 
 ```csharp
@@ -934,6 +936,80 @@ Every public and protected type, method, property, field, enum member, event and
 - **Thread safety** — `Process` serializes access per mind; `ProcessAsync` offloads to the thread pool. Events are raised synchronously inside the cycle.
 - **Pluggable backends, honest defaults** — every perception/generation capability ships with a dependency-free simulated backend that implements *real algorithms* (feature-hashed embeddings, a real expression parser, real WAV synthesis, script-based language detection). When you need production quality, implement the corresponding backend interface (`IVisionBackend`, `IAudioBackend`, `IEmbeddingModel`, `ITranslationBackend`, `ICodeBackend`, `IMediaBackend`) — nothing else changes.
 - **No dependencies beyond `Microsoft.Data.Sqlite`** — the neural network, inference engine, embeddings, parsers and synthesizers are all implemented in the library itself.
+
+## Unsloth Studio: thinking toggle + effort levels in the exported GGUF
+
+Unsloth Studio reads ONLY the exported GGUF's `tokenizer.chat_template`
+(`detect_reasoning_flags` in `studio/backend/core/inference/llama_cpp.py`).
+When the template text contains BOTH `enable_thinking` and
+`reasoning_effort`, Studio shows a thinking toggle plus an effort selector;
+the levels it offers are every QUOTED rung of the canonical scale
+(`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) found anywhere
+in the template text — including the embedded capability manifest — with
+`none` ignored. Cognify thinking-enabled minds therefore generate a cue that
+carries both trigger strings, and the effort ladder in the embedded manifest
+equals the mind's thinking ceiling (`ThinkingCeiling.Only1..Only5` → low …
+max). A reasoning ceiling above the thinking ceiling is CLAMPED to the
+thinking ladder inside the template manifest (the GGUF holds frozen weights —
+the exported model cannot honor more rungs than thinking allows); the
+`cognify.reasoning.*` KV keys keep the true ceiling. Minds built without
+`WithThinking` carry neither trigger string.
+
+Export call (after a deep training pass, context set on the transformer):
+
+```csharp
+var mind = MindBuilder.Create("Fino")
+    .WithThinking(t => t.UpTo(ThinkingCeiling.Only3))
+    // … capabilities …
+    .Build();
+mind.TrainFile("corpus.txt");
+mind.TrainDeepModel(30);
+MindExporter.ExportGgufForLlamaCpp(mind, path,
+    new ExportOptions { LlamaCppContextLength = 128 });
+```
+
+(with `WithTransformer(c => c with { ContextLen = 64 })` on the builder when
+you want the trained window narrower than the exported one — the exporter
+interpolates the position embeddings up to `LlamaCppContextLength`.)
+
+The rendered cue, when a client passes `reasoning_effort`:
+
+- word-tokenizer minds (default): `effort low<eos>assistant thought`
+- byte-level minds: `effort: low<eos>assistant: thought:`
+
+With no variables the render is byte-identical to the pre-effort template;
+with `enable_thinking=false` the cue is the plain form and the effort line
+never appears — the export self-verifies all three shapes.
+
+**Honest limits**
+
+- Effort levels only change PROMPT TEXT. The GGUF holds frozen weights, not
+  the C# thinking loop — the exported model has no runtime deliberation.
+- The words `effort` and every level name must be in the training
+  vocabulary, and paired with thoughts of increasing length, or the cue
+  tokenizes to `<unk>` fragments and the effort selector does nothing.
+  `EffortTrainingLines.Generate()` produces exactly that pairing — observe
+  its lines like chat lines, then run the deep pass. Without that training
+  the effort selector only changes the prompt text.
+- `assistant thought` is not a `<think>…</think>` block, so Studio shows
+  thoughts as plain text (deliberately — a `<think>` block would need the
+  tag tokens trained into the vocabulary and a generation-side wrapper).
+- Memory, emotions, goals, vision, audio, code, generation and web search
+  run only in the Cognify runtime; Studio cannot see them. Tool detection
+  works only if the template puts `tools` in the prompt (already true for
+  `WithTools` minds).
+
+Verify an exported file with `scripts/check_unsloth_detection.py`:
+
+```
+python3 scripts/check_unsloth_detection.py fino-llamacpp.gguf
+# style:  enable_thinking_effort
+# levels: low, medium, high
+```
+
+It reimplements Studio's scan, prints style + levels, and exits non-zero if
+a thinking mind does not report `enable_thinking_effort`.
+
 
 ## License
 

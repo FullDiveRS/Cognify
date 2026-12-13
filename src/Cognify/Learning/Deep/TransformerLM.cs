@@ -66,7 +66,7 @@ public sealed record TransformerConfig
 
     /// <summary>Maximum windows sampled per training epoch (bounds CPU time on
     /// large corpora; each epoch sees a fresh random subset).</summary>
-    public int MaxWindowsPerEpoch { get; init; } = 96;
+    public int MaxWindowsPerEpoch { get; init; } = 512;
 
     /// <summary>Gradient clipping (global L2 norm) — keeps tiny-model training stable.</summary>
     public double GradClip { get; init; } = 1.0;
@@ -105,11 +105,53 @@ public sealed record TransformerTrainingReport
     /// <summary>True when Patience stopped the run before all planned epochs.</summary>
     public bool StoppedEarly { get; init; }
 
+    /// <summary>Held-out loss after each epoch, in order — the metric early
+    /// stopping watches (null when nothing was held out for this run).</summary>
+    public List<double>? ValidationLosses { get; init; }
+
+    /// <summary>The best held-out loss seen during the run (null when nothing
+    /// was held out). With <c>RestoreBest</c> on, the returned model's
+    /// weights are exactly the ones that produced this number.</summary>
+    public double? BestValidationLoss { get; init; }
+
+    /// <summary>True when the weights were rolled back to the best monitored
+    /// epoch (restore-best early stopping) instead of ending on the last one.</summary>
+    public bool RestoredBest { get; init; }
+
     /// <summary>One-line human-readable digest of the pass — epochs, windows,
     /// loss trajectory, parameter count and duration.</summary>
+    public override string ToString()
+    {
+        var s = $"{Epochs} epoch(s) on {Windows} window(s): loss {InitialLoss:F3} -> {FinalLoss:F3} " +
+                $"({Parameters:N0} parameters, {Vocabulary} words, {Duration.TotalMilliseconds:F0} ms)";
+        if (BestValidationLoss is { } bv) s += $", held-out best {bv:F3}{(RestoredBest ? " (restored)" : "")}";
+        if (StoppedEarly) s += ", stopped early";
+        return s;
+    }
+}
+
+/// <summary>The honest validation report for a word-level model: the plain
+/// loss (all targets), the known-token loss (targets the model could name),
+/// the <c>&lt;unk&gt;</c> target count and the uniform baseline over the same
+/// pairs. A tiny corpus's held-out lines inevitably contain unseen words —
+/// 23% of the old Fino validation was <c>&lt;unk&gt;</c> targets clamped at
+/// 27.6 nats each, which is how a "worse than uniform" 8.16 nats/token was
+/// mostly a coverage number, not a learning number. Perplexity
+/// (<c>e^Loss</c>) and coverage (<c>1 − unk share</c>) are derived.</summary>
+public sealed record EvaluationResult(
+    double Loss, double KnownTokenLoss, int Tokens, int UnkTokens,
+    double UniformLoss, int Vocabulary)
+{
+    /// <summary>Per-token perplexity of the headline loss (NaN when empty).</summary>
+    public double Perplexity => double.IsNaN(Loss) || Loss > 500 ? double.NaN : Math.Exp(Loss);
+
+    /// <summary>Share of scored targets the model could actually name (1 = none unseen).</summary>
+    public double Coverage => Tokens > 0 ? 1.0 - (double)UnkTokens / Tokens : double.NaN;
+
     public override string ToString() =>
-        $"{Epochs} epoch(s) on {Windows} window(s): loss {InitialLoss:F3} -> {FinalLoss:F3} " +
-        $"({Parameters:N0} parameters, {Vocabulary} words, {Duration.TotalMilliseconds:F0} ms)";
+        $"{Loss:F3} nats/token over {Tokens} pairs" +
+        (UnkTokens > 0 ? $" (unk {UnkTokens}/{Tokens} = {Coverage:P0}, known-only {KnownTokenLoss:F3})" : "") +
+        (double.IsNaN(UniformLoss) ? "" : $", uniform {UniformLoss:F3}");
 }
 
 /// <summary>
@@ -138,13 +180,29 @@ public sealed class TransformerLM
     private readonly Random _rng;
     private readonly AdamOptimizer _adam = new();
 
-    // Special tokens always occupy ids 0..3.
+    // Special tokens. Ids 0..3 exist in both tokenizer modes; the two think
+    // markers exist in WORD mode only (ids 4..5) — they carry the llama.cpp
+    // reasoning protocol (<think> opens a thought the chat template emits
+    // after the assistant cue, </think> closes it and the answer follows),
+    // which ObserveDialogue trains and the exported template renders. Byte
+    // mode keeps the historical 4-token specials (its pieces are raw text).
     private const string PadTok = "<pad>";
     private const string UnkTok = "<unk>";
     private const string BosTok = "<bos>";
     private const string EosTok = "<eos>";
+    private const string ThinkTok = "<think>";
+    private const string ThinkEndTok = "</think>";
     private const int PadId = 0, UnkId = 1, BosId = 2, EosId = 3;
-    private const int SpecialCount = 4;
+    /// <summary>Vocabulary id of the thinking-open marker (word mode).</summary>
+    public const int ThinkTokenId = 4;
+    /// <summary>Vocabulary id of the thinking-close marker (word mode).</summary>
+    public const int ThinkEndTokenId = 5;
+    /// <summary>Vocabulary id of the sequence-opening special (both modes).</summary>
+    public const int BosTokenId = 2;
+    /// <summary>Vocabulary id of the turn/sequence boundary special (both modes).</summary>
+    public const int EosTokenId = 3;
+    private int SpecialCount => _cfg.Tokenizer == ModelTokenizer.Word ? 6 : 4;
+    private bool HasThinkTokens => _cfg.Tokenizer == ModelTokenizer.Word;
 
     // Vocabulary ---------------------------------------------------------
     private readonly List<string> _vocab = [PadTok, UnkTok, BosTok, EosTok];
@@ -176,8 +234,12 @@ public sealed class TransformerLM
 
     private double[] _lnFG = [], _lnFB = [];   // final LayerNorm
 
-    // Rolling training corpus ---------------------------------------------
-    private readonly Queue<string> _buffer = new();
+    // Rolling training corpus. Items are either plain sentences (encoded at
+    // stream-build time like always) or dialogue blocks — pre-encoded token
+    // fragments from ObserveDialogue that carry the llama.cpp reasoning
+    // protocol's think markers, which no text encoding can produce.
+    private readonly record struct BufferItem(string? Sentence, int[]? Fragment);
+    private readonly Queue<BufferItem> _buffer = new();
     private long _tokensObserved;
     private long _tokensSinceTrain;
     private int _epochsTrained;
@@ -194,6 +256,7 @@ public sealed class TransformerLM
         if (_cfg.Loop < 1 || _cfg.Loop > 8)
             throw new ArgumentException($"Loop ({_cfg.Loop}) must be between 1 and 8 (1 = classic architecture).");
         if (_cfg.Tokenizer == ModelTokenizer.ByteLevel) InitByteVocab();
+        else { AddVocabSlot(ThinkTok); AddVocabSlot(ThinkEndTok); }   // ids 4, 5 (word mode)
         _rng = new Random(_cfg.Seed);
         Allocate();
     }
@@ -373,7 +436,7 @@ public sealed class TransformerLM
             int added = 0;
             foreach (var sentence in SplitSentences(text))
             {
-                _buffer.Enqueue(sentence);
+                _buffer.Enqueue(new BufferItem(sentence, null));
                 added++;
                 if (_cfg.Tokenizer == ModelTokenizer.Word)
                 {
@@ -392,6 +455,68 @@ public sealed class TransformerLM
             while (_buffer.Count > MaxBufferedSentences) _buffer.Dequeue();
         }
     }
+
+    /// <summary>
+    /// Observes one structured dialogue turn — the chat shape the exported
+    /// chat template and llama.cpp's reasoning protocol actually produce:
+    /// <c>user …</c> &lt;eos&gt; [<c>effort …</c> &lt;eos&gt;]
+    /// <c>assistant thought</c> &lt;think&gt; thought &lt;/think&gt; answer
+    /// &lt;eos&gt;. Unlike <see cref="Observe"/>, the turn lands in the
+    /// training buffer as ONE contiguous block (the think markers are
+    /// inserted as tokens — no text encoding can produce them in word mode),
+    /// so sampled windows see the full arc and generation learns to close
+    /// the thought with <c>&lt;/think&gt;</c> before speaking the answer.
+    /// A null <paramref name="thought"/> trains the direct-answer arc the
+    /// <c>enable_thinking=false</c> cue needs (cue <c>assistant</c>, no think
+    /// markers). Word mode only — byte-mode pieces cannot carry the markers.
+    /// </summary>
+    public void ObserveDialogue(string user, string? thought, string answer,
+        string? effort = null)
+    {
+        if (!HasThinkTokens)
+            throw new NotSupportedException(
+                "ObserveDialogue requires the word tokenizer (the think markers are word-mode specials).");
+        if (string.IsNullOrWhiteSpace(user) || string.IsNullOrWhiteSpace(answer))
+            throw new ArgumentException("user and answer turns must be non-empty.");
+        lock (_gate)
+        {
+            var fragment = new List<int>();
+            void Add(string text)
+            {
+                foreach (var w in Tokenize(text)) EnsureWord(w);
+                fragment.AddRange(EncodeText(text));
+            }
+            // The role prefix is part of the trained surface: the exported
+            // chat template renders "{{ role }}{{ sep }}{{ content }}" —
+            // "user hello<eos>…" — so the arc must carry the same prefix, or
+            // every deployed prompt starts with a token the model has never
+            // seen in position.
+            Add("user " + user);
+            fragment.Add(EosId);
+            if (!string.IsNullOrWhiteSpace(effort)) { Add("effort " + effort); fragment.Add(EosId); }
+            if (string.IsNullOrWhiteSpace(thought))
+            {
+                Add("assistant");
+            }
+            else
+            {
+                Add("assistant thought");
+                fragment.Add(ThinkTokenId);
+                Add(thought);
+                fragment.Add(ThinkEndTokenId);
+            }
+            Add(answer);
+            var block = fragment.ToArray();
+            _buffer.Enqueue(new BufferItem(null, block));
+            _tokensObserved += block.Length;
+            _tokensSinceTrain += block.Length;
+            while (_buffer.Count > MaxBufferedSentences) _buffer.Dequeue();
+        }
+    }
+
+    /// <summary>How many structured dialogue turns are waiting in the
+    /// training buffer (alongside the plain sentences).</summary>
+    public int BufferedDialogues { get { lock (_gate) return _buffer.Count(b => b.Fragment is not null); } }
 
     /// <summary>Maximum sentences kept in the rolling training buffer.</summary>
     public const int MaxBufferedSentences = 1000;
@@ -504,14 +629,100 @@ public sealed class TransformerLM
     {
         var clock = Stopwatch.StartNew();
 
-        // Build the token stream: sentences separated by explicit boundaries,
-        // so n-grams (here: attention patterns) never cross sentence ends.
+        // Build the token stream: buffer items separated by <eos>. No
+        // <bos> — the exported GGUF sets add_bos_token=false, so llama.cpp
+        // prompts begin at position 0 with the user turn, and the learned
+        // positional embeddings must match that layout exactly. Plain sentences are encoded here; dialogue
+        // blocks from ObserveDialogue append their pre-encoded fragment
+        // (which already carries the user/effort/think/answer arc's own
+        // <eos> boundaries) so the arc stays contiguous. llama.cpp (and
+        // Mind's own runtime) feed prompts as LEFT-ALIGNED token sequences
+        // whose turns are joined with <eos>, so training windows must cross
+        // sentence boundaries and sit at positions 0..k-1.
+        //
+        // VALIDATION SPLIT: explicit ValidationLines, or — when none are
+        // given — the tail of the buffer (ValidationFraction, minimum 8
+        // items) is held OUT of the training stream and scored every epoch.
+        // Early stopping then watches the HELD-OUT loss instead of the
+        // training loss: training loss keeps falling while the model
+        // memorizes its windows, which is exactly how the old loop ran all
+        // 30 epochs into a state worse than uniform on anything it had not
+        // memorized. With RestoreBest the weights roll back to the best
+        // monitored epoch before returning.
         var stream = new List<int>();
-        foreach (var sentence in _buffer)
+        List<int[]>? valSeqs = null;
+        List<BufferItem> trainItems;
+        if (options.ValidationLines is { Count: > 0 } explicitVal)
         {
-            stream.Add(BosId);
-            foreach (var id in EncodeText(sentence)) stream.Add(id);
-            stream.Add(EosId);
+            trainItems = [.. _buffer];
+            valSeqs = explicitVal.Select(FrameSequence).Where(s => s.Length > 1).ToList();
+        }
+        else if (options.ValidationFraction > 0 && _buffer.Count >= 8)
+        {
+            var items = _buffer.ToArray();
+            int holdOut = Math.Max(1, (int)Math.Round(items.Length * Math.Min(0.5, options.ValidationFraction)));
+            trainItems = [.. items[..^holdOut]];
+            valSeqs = items[^holdOut..]
+                .Select(item => item.Fragment is not null
+                    ? item.Fragment.Append(EosId).ToArray()
+                    : FrameSequence(item.Sentence!))
+                .Where(s => s.Length > 1).ToList();
+            if (valSeqs.Count == 0) valSeqs = null;
+        }
+        else
+        {
+            trainItems = [.. _buffer];
+        }
+        var boundaryX = new List<int[]>();
+        var boundaryY = new List<int[]>();
+        var boundaryK = new List<int>();
+        foreach (var item in trainItems)
+        {
+            int start = stream.Count;
+            AppendItem(item, stream);
+            if (item.Fragment is null) continue;
+            foreach (var rel in ComputeArcBoundaries(item.Fragment))
+            {
+                // A think-close boundary whose window cannot hold the user
+                // turn (arc longer than the context) teaches the answer
+                // MARGINALLY — an unconditioned average over every prompt —
+                // and those windows outnumber the discriminating short ones,
+                // drowning the answer bridge in noise. Skip them: the
+                // answer-last boundary needs no user context, and the
+                // think-close transition transfers from the short arcs.
+                if (item.Fragment[rel] == ThinkEndTokenId && rel >= _cfg.ContextLen)
+                    continue;
+                // Deployment-exact window: THE ARC ALONE, truncated to the
+                // last ContextLen tokens ending at the boundary — the layout
+                // llama.cpp renders for a conversation's FIRST message
+                // (add_bos_token=false, no history before the user turn).
+                int s = Math.Max(0, rel - _cfg.ContextLen + 1);
+                int k = rel - s + 1;
+                var x = new int[_cfg.ContextLen];
+                for (int j = 0; j < k; j++) x[j] = item.Fragment[s + j];
+                var y = new int[_cfg.ContextLen];
+                for (int j = 0; j + 1 < k; j++) y[j] = x[j + 1];
+                y[k - 1] = rel + 1 < item.Fragment.Length ? item.Fragment[rel + 1] : EosId;
+                for (int copy = 0; copy < Math.Max(1, options.BoundaryWindowCopies); copy++)
+                { boundaryX.Add(x); boundaryY.Add(y); boundaryK.Add(k); }
+
+                // Mid-conversation window: the same boundary with the stream's
+                // own history before it — the layout llama.cpp renders once
+                // earlier turns exist.
+                int b = start + rel;
+                if (b + 1 < stream.Count)
+                {
+                    int hs = Math.Max(0, b - _cfg.ContextLen + 1);
+                    int hk = b - hs + 1;
+                    var hx = new int[_cfg.ContextLen];
+                    for (int j = 0; j < hk; j++) hx[j] = stream[hs + j];
+                    var hy = new int[_cfg.ContextLen];
+                    for (int j = 0; j + 1 < hk; j++) hy[j] = hx[j + 1];
+                    hy[hk - 1] = stream[b + 1];
+                    for (int copy = 0; copy < Math.Max(1, options.BoundaryWindowCopies); copy++)
+                    { boundaryX.Add(hx); boundaryY.Add(hy); boundaryK.Add(hk); }
+                }
+            }
         }
         _tokensSinceTrain = 0;
 
@@ -526,64 +737,70 @@ public sealed class TransformerLM
             };
         }
 
-        // Training windows: EVERY contiguous subsequence of every sentence,
-        // left-padded with <bos> when shorter than the context. Covering all
-        // (start, end) pairs means every layout inference can produce —
-        // sentence-initial prefixes, mid-sentence fragments like
-        // "sat on the", long full windows, and the empty all-<bos> prompt —
-        // appears in training exactly as <see cref="PadTokens"/> builds it.
-        var windowsX = new List<int[]>();
-        var windowsY = new List<int[]>();
-        foreach (var sentence in _buffer)
-        {
-            var ids = new List<int> { BosId };
-            foreach (var id in EncodeText(sentence)) ids.Add(id);
-            ids.Add(EosId);
-
-            int len = ids.Count;
-            for (int st = 0; st < len - 1; st++)
-            {
-                int maxE = Math.Min(len, st + 1 + _cfg.ContextLen);
-                for (int e = st + 1; e < maxE; e++)
-                {
-                    // Context = ids[st..e-1] left-padded with <bos>; the
-                    // target row is the context shifted left with the true
-                    // next token appended at the last position.
-                    var x = new int[_cfg.ContextLen];
-                    int windowLen = e - st;
-                    int pad = _cfg.ContextLen - windowLen;
-                    for (int j = 0; j < pad; j++) x[j] = BosId;
-                    for (int j = 0; j < windowLen; j++) x[pad + j] = ids[st + j];
-                    windowsX.Add(x);
-
-                    var y = new int[_cfg.ContextLen];
-                    for (int j = 0; j < _cfg.ContextLen - 1; j++) y[j] = x[j + 1];
-                    y[_cfg.ContextLen - 1] = ids[e];
-                    windowsY.Add(y);
-                }
-            }
-        }
-
-        int epochWindowCount = Math.Min(windowsX.Count, _cfg.MaxWindowsPerEpoch);
-        var order = Enumerable.Range(0, windowsX.Count).ToArray();
-        var rng = new Random(_cfg.Seed + _epochsTrained * 7919);
-        double initialLoss = double.NaN, finalLoss = double.NaN;
-
-        // The training loop: each epoch shuffles the windows, runs Adam
-        // batches at the run's learning rate, reports the epoch loss to the
-        // Progress callback, then decays the rate. Patience + MinDelta stop
-        // the run early when the loss stops improving.
         int planned = Math.Max(1, options.Epochs);
         double lr = options.LearningRate ?? _cfg.LearningRate;
         var perEpoch = new List<double>();
+        var valEpoch = new List<double>();
         var rates = new List<double>();
         double best = double.PositiveInfinity;
+        double bestVal = double.NaN;
+        WeightSnapshot? bestWeights = null;
         int stagnant = 0, ran = 0;
-        bool stoppedEarly = false;
+        bool stoppedEarly = false, restoredBest = false;
+
+        // The training loop: the window set is SAMPLED ONCE — contiguous
+        // LEFT-ALIGNED slices stream[i..i+k) at positions 0..k-1 (k ≤
+        // ContextLen), targets shifted left with the true next stream token
+        // at position k-1, positions ≥ k masked out of the loss. Every
+        // window length occurs at every stream position, exactly the layouts
+        // llama.cpp's left-aligned prompts (and PadTokens' truncation)
+        // produce. A fixed set keeps the per-epoch losses comparable (each
+        // epoch sees the same windows in a fresh order); a fresh set every
+        // epoch would make the loss fluctuate with the sample, not the
+        // learning. WindowLengthBias forces that share of windows to the
+        // FULL available length (k = min(ContextLen, remaining)): uniform k
+        // left 92% of windows shorter than the context, so the user →
+        // thought → answer arc of a dialogue (10–13 tokens) was almost never
+        // trained and the exported model could not bridge cue to answer.
+        var rng = new Random(_cfg.Seed + _epochsTrained * 7919);
+        int sLen = stream.Count;
+        int epochWindowCount = Math.Min(_cfg.MaxWindowsPerEpoch, sLen - 1);
+        var windowsX = new List<int[]>(epochWindowCount);
+        var windowsY = new List<int[]>(epochWindowCount);
+        var windowsK = new List<int>(epochWindowCount);
+        for (int w = 0; w < epochWindowCount; w++)
+        {
+            int i = rng.Next(sLen - 1);
+            int maxK = Math.Min(_cfg.ContextLen, sLen - i - 1);
+            int k = rng.NextDouble() < options.WindowLengthBias
+                ? maxK
+                : 1 + rng.Next(maxK);
+            var x = new int[_cfg.ContextLen];
+            for (int j = 0; j < k; j++) x[j] = stream[i + j];
+            var y = new int[_cfg.ContextLen];
+            for (int j = 0; j + 1 < k; j++) y[j] = x[j + 1];
+            y[k - 1] = stream[i + k];   // true next token; i + k < sLen
+            windowsX.Add(x);
+            windowsY.Add(y);
+            windowsK.Add(k);
+        }
+
+        // Boundary windows (both layouts above): the structural transitions
+        // of dialogue arcs — the direct-answer cue (assistant → answer), the
+        // think-close marker (</think> → answer) and the answer's last token
+        // (→ <eos>) — are the whole point of chat training, yet a uniform
+        // window sample ends on one only ~5% of the time, so the exported
+        // model could open a thought but never reliably reach the answer.
+        windowsX.AddRange(boundaryX);
+        windowsY.AddRange(boundaryY);
+        windowsK.AddRange(boundaryK);
+        epochWindowCount = windowsX.Count;
+        var order = Enumerable.Range(0, epochWindowCount).ToArray();
+        double initialLoss = double.NaN, finalLoss = double.NaN;
 
         for (int e = 0; e < planned; e++)
         {
-            // Fisher-Yates with the epoch rng, then take a bounded sample.
+            // Fisher-Yates with the epoch rng, then take the whole set.
             for (int i = order.Length - 1; i > 0; i--)
             {
                 int j = rng.Next(i + 1);
@@ -596,7 +813,7 @@ public sealed class TransformerLM
             for (int start = 0; start < epochWindowCount; start += _cfg.BatchSize)
             {
                 int end = Math.Min(epochWindowCount, start + _cfg.BatchSize);
-                double loss = TrainBatch(windowsX, windowsY, order, start, end, lr);
+                double loss = TrainBatch(windowsX, windowsY, windowsK, order, start, end, lr);
                 if (double.IsNaN(initialLoss)) initialLoss = loss;
                 lossSum += loss * (end - start);
                 lossN += end - start;
@@ -606,11 +823,29 @@ public sealed class TransformerLM
             perEpoch.Add(finalLoss);
             rates.Add(lr);
             ran = e + 1;
+
+            // Held-out loss after this epoch's updates — the metric early
+            // stopping watches (training loss only when nothing is held out).
+            double monitored = finalLoss;
+            if (valSeqs is not null)
+            {
+                double valSum = 0; int valN = 0;
+                foreach (var seq in valSeqs)
+                {
+                    var (sum, _, count, _) = ScoreSequence(seq);
+                    valSum += sum; valN += count;
+                }
+                double valLoss = valN > 0 ? valSum / valN : double.NaN;
+                valEpoch.Add(valLoss);
+                if (!double.IsNaN(valLoss)) monitored = valLoss;
+            }
             options.Progress?.Invoke(ran, planned, finalLoss);
 
-            if (finalLoss < best - options.MinDelta)
+            if (monitored < best - options.MinDelta)
             {
-                best = finalLoss;
+                best = monitored;
+                bestVal = valSeqs is not null && valEpoch.Count > 0 ? valEpoch[^1] : double.NaN;
+                if (options.RestoreBest) bestWeights = TakeSnapshot();
                 stagnant = 0;
             }
             else if (options.Patience > 0 && ++stagnant >= options.Patience && ran < planned)
@@ -621,12 +856,22 @@ public sealed class TransformerLM
             lr *= options.Decay;
         }
 
+        // Roll the weights back to the best monitored epoch (default on):
+        // the caller trains for a MODEL, not a training-loss number. The
+        // snapshot also restores the lastLoss it was taken with (NaN here
+        // would break the JSON snapshot serialization downstream).
+        if (options.RestoreBest && bestWeights is not null && ran > 0)
+        {
+            RestoreSnapshot(bestWeights);
+            restoredBest = true;
+        }
+
         _epochsTrained += ran;
         clock.Stop();
         return new TransformerTrainingReport
         {
             Epochs = ran,
-            Windows = epochWindowCount,
+            Windows = ran > 0 ? epochWindowCount : 0,
             InitialLoss = double.IsNaN(initialLoss) ? finalLoss : initialLoss,
             FinalLoss = finalLoss,
             Parameters = ParameterCount,
@@ -635,11 +880,69 @@ public sealed class TransformerLM
             PerEpochLosses = perEpoch,
             LearningRates = rates,
             StoppedEarly = stoppedEarly,
+            ValidationLosses = valEpoch.Count > 0 ? valEpoch : null,
+            BestValidationLoss = valSeqs is not null && !double.IsNaN(bestVal) ? bestVal : null,
+            RestoredBest = restoredBest,
         };
     }
 
-    // Trains one Adam batch of windows at the given rate; returns the batch's mean loss.
-    private double TrainBatch(List<int[]> xs, List<int[]> ys, int[] order, int start, int end, double lr)
+    // Appends one buffer item to the training stream, closing it with <eos>
+    // (dialogue fragments keep their internal turn boundaries; the <eos>
+    // here closes the answer exactly like the exported chat format does).
+    private void AppendItem(BufferItem item, List<int> stream)
+    {
+        if (item.Fragment is not null) stream.AddRange(item.Fragment);
+        else stream.AddRange(EncodeText(item.Sentence!));
+        stream.Add(EosId);
+    }
+
+    // Structural positions inside a dialogue fragment whose NEXT token is a
+    // transition the model must learn exactly: the bare assistant cue of a
+    // direct-answer arc (→ the answer's first word), the think-open marker
+    // (→ the thought's first word — the template puts <think> IN the prompt,
+    // so generation starts here), the think-close marker (→ the answer's
+    // first word), and the fragment's last token (→ the closing <eos>).
+    // Random window sampling rarely ends on one of these; TrainLocked
+    // guarantees each one a full-length window every epoch.
+    private List<int> ComputeArcBoundaries(int[] fragment)
+    {
+        var result = new List<int>();
+        int assistantId = _index.GetValueOrDefault("assistant", -1);
+        int thoughtId = _index.GetValueOrDefault("thought", -1);
+        for (int j = 0; j + 1 < fragment.Length; j++)
+            if (fragment[j] == ThinkEndTokenId
+                || fragment[j] == ThinkTokenId
+                // The close DECISION: the thought's last token must PREDICT
+                // </think>. Without this boundary the emission of the close
+                // marker is trained only through randomly sampled windows
+                // (~a 10% shot per epoch), while every phrase→phrase
+                // transition is trained in full-arc windows — so a trained
+                // model chains pool phrases forever and never closes the
+                // thought. The close decision is context-free by design
+                // (the thought pool is fixed), so these windows are added
+                // at every arc length, no user-turn skip.
+                || fragment[j + 1] == ThinkEndTokenId
+                || (assistantId >= 0 && fragment[j] == assistantId && fragment[j + 1] != thoughtId))
+                result.Add(j);
+        result.Add(fragment.Length - 1);
+        return result.Distinct().ToList();
+    }
+
+    // Sentence/text → token sequence + closing <eos> for held-out scoring —
+    // the framing a line has inside the training stream and an observed line
+    // has inside a llama.cpp prompt (add_bos_token=false: no <bos>).
+    private int[] FrameSequence(string text)
+    {
+        var ids = EncodeText(text).ToList();
+        ids.Add(EosId);
+        return [.. ids];
+    }
+
+    // Trains one Adam batch of sampled windows at the given rate; returns the
+    // batch's mean loss over the UNMASKED positions (a window of content
+    // length k trains positions 0..k-1 only — the tail positions hold no
+    // meaningful targets).
+    private double TrainBatch(List<int[]> xs, List<int[]> ys, List<int> ks, int[] order, int start, int end, double lr)
     {
         int t = _cfg.ContextLen, v = _vocab.Count;
         var grads = NewGrads();
@@ -649,12 +952,20 @@ public sealed class TransformerLM
         {
             var cache = ForwardWindow(xs[order[s]], training: true);
             var targets = ys[order[s]];
+            int k = Math.Min(ks[order[s]], t);
 
-            // Cross-entropy + softmax over the whole vocabulary, at every position.
+            // Cross-entropy + softmax over the whole vocabulary, at the
+            // unmasked positions (0..k-1); masked positions get zero gradient.
             var dLogits = new double[t][];
+            double windowLoss = 0;
             for (int p = 0; p < t; p++)
             {
                 var row = new double[v];
+                if (p >= k)
+                {
+                    dLogits[p] = row;
+                    continue;
+                }
                 double lossRow = 0;
                 for (int i = 0; i < v; i++)
                 {
@@ -665,13 +976,16 @@ public sealed class TransformerLM
                         row[i] -= 1.0;
                     }
                 }
-                for (int i = 0; i < v; i++) row[i] /= t;   // mean over positions
+                for (int i = 0; i < v; i++) row[i] /= k;   // mean over trained positions
                 dLogits[p] = row;
-                lossSum += lossRow;
+                windowLoss += lossRow;
             }
-            lossSum /= t; // per-position mean for this window
-
             BackwardWindow(cache, targets, dLogits, grads);
+            // This window's per-position mean. (The old code divided the
+            // RUNNING batch total here, folding every earlier window's loss
+            // into the reported number — the "loss" the report and the early
+            // stopping watched was not the mean cross-entropy at all.)
+            lossSum += windowLoss / k;
         }
 
         int batch = end - start;
@@ -1442,10 +1756,16 @@ public sealed class TransformerLM
             if (_epochsTrained == 0) return [];
 
             var tokens = EncodeContext(context);
-            var cache = ForwardWindow(PadTokens(tokens), training: false);
+            var window = PadTokens(tokens);
+            // The next-token logits live at the LAST CONTENT position (the
+            // window is left-aligned; positions beyond the prompt hold <pad>
+            // and are hidden by causal attention) — the same position
+            // llama.cpp reads after a prompt of n tokens.
+            var cache = ForwardWindow(window, training: false);
+            var last = Math.Min(tokens.Length, t) - 1;
             var probs = Softmax(_byteBias is null
-                ? cache.Logits[t - 1]
-                : BiasedLogits(cache.Logits[t - 1]));
+                ? cache.Logits[last]
+                : BiasedLogits(cache.Logits[last]));
 
             var candidates = new List<TokenPrediction>();
             for (int i = SpecialCount; i < _vocab.Count; i++)
@@ -1461,6 +1781,65 @@ public sealed class TransformerLM
     }
 
     /// <summary>
+    /// Token-id-level twin of <see cref="PredictNext"/>: predictions after an
+    /// ALREADY-ENCODED context, best first. Exists because the runtime chat
+    /// prompt is token-structured — turn cues and dialogue markers
+    /// (<c>&lt;think&gt;</c>) are vocabulary ids no text encoding can
+    /// produce — so callers building llama.cpp-shaped prompts need the id
+    /// path, and tests need to probe the trained arcs directly.
+    /// Untrained models return an empty list.
+    /// </summary>
+    public IReadOnlyList<TokenPrediction> PredictNextIds(IReadOnlyList<int> ids, int count = 5,
+        bool includeSpecials = false)
+    {
+        if (count < 1) count = 1;
+        lock (_gate)
+        {
+            if (_epochsTrained == 0 || ids is null || ids.Count == 0) return [];
+
+            var window = PadTokens([.. ids]);
+            var cache = ForwardWindow(window, training: false);
+            var last = Math.Min(ids.Count, t) - 1;
+            var probs = Softmax(_byteBias is null
+                ? cache.Logits[last]
+                : BiasedLogits(cache.Logits[last]));
+
+            // By default the specials (<eos>, <think>, </think>) are excluded
+            // from the ranking — the natural view for text generation. The
+            // think-protocol lives EXACTLY on those tokens, so callers that
+            // reason about the close decision pass includeSpecials: true;
+            // llama.cpp never filters them when serving.
+            int first = includeSpecials ? 0 : SpecialCount;
+            var candidates = new List<TokenPrediction>();
+            for (int i = first; i < _vocab.Count; i++)
+                if (probs[i] > 1e-9)
+                    candidates.Add(new TokenPrediction(TokenText(i), probs[i], i));
+
+            var top = candidates.OrderByDescending(p => p.Probability).Take(count).ToList();
+            double raw = top.Sum(p => p.Probability);
+            if (raw > 0)
+                top = top.Select(p => new TokenPrediction(p.Token, p.Probability / raw, p.TokenId)).ToList();
+            return top;
+        }
+    }
+
+    // True when the token run holds a <think> whose </think> never came —
+    // the "thinking is open" state in which generation must not stop (the
+    // same rule llama-server applies when a chat template forces the tag
+    // open). Word mode only; other modes never contain the markers.
+    private bool ContainsOpenThink(List<int> ids)
+    {
+        if (!HasThinkTokens) return false;
+        bool open = false;
+        foreach (var id in ids)
+        {
+            if (id == ThinkTokenId) open = true;
+            else if (id == ThinkEndTokenId) open = false;
+        }
+        return open;
+    }
+
+    /// <summary>
     /// Mean per-token log-probability of a text under the model — the neural
     /// fluency score (same convention as <see cref="NextTokenModel.Score"/>:
     /// 0 means "no opinion", closer to 0 from below means more natural).
@@ -1473,18 +1852,22 @@ public sealed class TransformerLM
             var encoded = EncodeText(text ?? "");
             if (encoded.Length == 0) return 0;
 
-            var ids = new List<int> { BosId };
-            foreach (var id in encoded) ids.Add(id);
-            ids.Add(EosId);
+            // Stream framing (no <bos>: prompts run without one —
+            // add_bos_token=false): the scored text plus its closing <eos>.
+            var ids = new List<int>(encoded) { EosId };
 
             double sum = 0;
             int n = 0;
+            // pos = 0 is the text's first token — no left context exists to
+            // predict it from (prompts run without <bos>), so scoring starts
+            // at the second token, exactly like Evaluate's pair loop.
             for (int pos = 1; pos < ids.Count; pos++)
             {
                 int start = Math.Max(0, pos - _cfg.ContextLen);
                 var window = ids.GetRange(start, pos - start);
                 var cache = ForwardWindow(PadTokens([.. window]), training: false);
-                var probs = Softmax(cache.Logits[t - 1]);
+                // left-aligned window: the prediction lives at the last content position
+                var probs = Softmax(cache.Logits[window.Count - 1]);
                 sum += Math.Log(Math.Max(probs[ids[pos]], 1e-12));
                 n++;
             }
@@ -1509,22 +1892,42 @@ public sealed class TransformerLM
             {
                 var window = ids.Count > _cfg.ContextLen ? ids.TakeLast(_cfg.ContextLen).ToArray() : [.. ids];
                 var cache = ForwardWindow(PadTokens([.. window]), training: false);
-                var logits = _byteBias is null ? cache.Logits[t - 1] : BiasedLogits(cache.Logits[t - 1]);
+                // left-aligned: next-token logits sit at the last content position
+                var read = window.Length - 1;
+                var logits = _byteBias is null ? cache.Logits[read] : BiasedLogits(cache.Logits[read]);
 
                 // Temperature sampling over the real word tokens PLUS the
                 // end token — the stop behavior llama.cpp has (EOS is part
                 // of the distribution the model was trained to predict at
                 // sentence ends), so a finished sentence can end itself
-                // instead of always running to maxTokens. Pad/unk/bos stay
-                // excluded.
+                // instead of always running to maxTokens. Pad/unk/bos and
+                // the think markers stay excluded (a thought marker in
+                // free-running text is ObserveDialogue's business).
+                int firstContent = Math.Max(EosId + 1, SpecialCount);
                 double max = double.NegativeInfinity;
-                for (int i = EosId; i < _vocab.Count; i++) max = Math.Max(max, logits[i]);
+                for (int i = EosId; i < _vocab.Count; i++)
+                {
+                    if (i != EosId && i < firstContent) continue;
+                    max = Math.Max(max, logits[i]);
+                }
                 var probs = new double[_vocab.Count];
                 double sum = 0;
                 for (int i = EosId; i < _vocab.Count; i++)
                 {
+                    if (i != EosId && i < firstContent) continue;
                     probs[i] = Math.Exp((logits[i] - max) / Math.Max(0.05, temperature));
                     sum += probs[i];
+                }
+                // Thinking guard: while a <think> is open (opened in the
+                // prompt tail or by generation, not yet closed), EOS stays
+                // out of the pool — the same rule llama-server applies when
+                // a template forces the thinking tag open, so the thought
+                // can't silently truncate before </think>.
+                bool thinkingOpen = ContainsOpenThink(ids);
+                if (thinkingOpen)
+                {
+                    sum -= probs[EosId];
+                    probs[EosId] = 0;
                 }
                 // No-triple guard: never let a token land three times in a
                 // row — the one degenerate loop a tiny word-level model
@@ -1555,71 +1958,189 @@ public sealed class TransformerLM
 
     /// <summary>
     /// Scores lines WITHOUT touching the weights or the observation buffer —
-    /// the validation half of a train/validation split. Builds the same
-    /// next-token windows training does (every contiguous subsequence of
-    /// each line, left-padded with bos) and averages the SAME cross-entropy
-    /// the training loop minimizes (full softmax over the vocabulary, every
-    /// window position) on a forward-only pass — so the number is directly
-    /// comparable to the deep-training report's loss. Returns (mean
-    /// nats/token, positions scored); the loss is NaN when the model is
-    /// untrained or nothing was scoreable.
+    /// the validation half of a train/validation split. Each line is framed
+    /// like a training-stream item (<c>&lt;bos&gt;</c> opens, tokens,
+    /// <c>&lt;eos&gt;</c> closes) and scored with sliding left-aligned
+    /// windows: every ADJACENT next-token pair is scored exactly once, with
+    /// the longest context the window allows (causal attention makes shorter
+    /// windows' predictions for the same pair identical). Returns the mean
+    /// cross-entropy in nats/token and the number of scored pairs — directly
+    /// comparable to <see cref="EvaluateDetailed"/>, whose
+    /// <see cref="EvaluationResult"/> also separates <c>&lt;unk&gt;</c>
+    /// targets (unseen words the model cannot name) from the honest
+    /// known-token loss. Returns (NaN, 0) when untrained or nothing was
+    /// scoreable. (Semantics note: this used to re-score every pair once per
+    //  containing window, weighting short contexts heavily; one pass per
+    /// pair is the standard language-model evaluation.)
     /// </summary>
     public (double Loss, int Tokens) Evaluate(IEnumerable<string> lines)
     {
+        var r = EvaluateDetailed(lines);
+        return (r.Loss, r.Tokens);
+    }
+
+    /// <summary>
+    /// The detailed form of <see cref="Evaluate"/>: the headline loss (all
+    /// targets, with <c>&lt;unk&gt;</c> clamped at 27.63 nats like training
+    /// sees it), the loss over KNOWN targets only, the <c>&lt;unk&gt;</c>
+    /// target count and the uniform baseline <c>ln(vocabulary)</c> over the
+    /// same pairs — the four numbers that make a tiny word-level model's
+    /// validation report honest. The old single number could look terrible
+    /// (8.2 nats against a 6.3-nat uniform floor) purely because 23% of the
+    /// held-out words had never been observed; the coverage split shows
+    /// whether the model is actually bad or merely seeing new words.
+    /// </summary>
+    public EvaluationResult EvaluateDetailed(IEnumerable<string> lines)
+    {
         lock (_gate)
         {
-            if (lines is null || _epochsTrained == 0) return (double.NaN, 0);
-            double nllSum = 0;
-            long positions = 0;
+            if (lines is null || _epochsTrained == 0)
+                return new EvaluationResult(double.NaN, double.NaN, 0, 0, double.NaN, _vocab.Count);
+            double nllSum = 0, knownSum = 0;
+            int positions = 0, unkTargets = 0;
             foreach (var line in lines)
             {
                 if (string.IsNullOrWhiteSpace(line)) continue;
-                var ids = new List<int> { BosId };
-                foreach (var id in EncodeText(line)) ids.Add(id);
-                ids.Add(EosId);
-
-                int len = ids.Count;
-                for (int st = 0; st < len - 1; st++)
-                {
-                    int maxE = Math.Min(len, st + 1 + _cfg.ContextLen);
-                    for (int e = st + 1; e < maxE; e++)
-                    {
-                        var x = new int[_cfg.ContextLen];
-                        int windowLen = e - st;
-                        int pad = _cfg.ContextLen - windowLen;
-                        for (int j = 0; j < pad; j++) x[j] = BosId;
-                        for (int j = 0; j < windowLen; j++) x[pad + j] = ids[st + j];
-
-                        var cache = ForwardWindow(x, training: false);
-                        for (int p = 0; p < _cfg.ContextLen; p++)
-                        {
-                            int y = p < _cfg.ContextLen - 1 ? x[p + 1] : ids[e];
-                            nllSum -= Math.Log(Math.Max(cache.Probs[p][y], 1e-12));
-                            positions++;
-                        }
-                    }
-                }
+                var (sum, kSum, count, unk) = ScoreSequence(FrameSequence(line));
+                nllSum += sum;
+                knownSum += kSum;
+                positions += count;
+                unkTargets += unk;
             }
-            return positions == 0 ? (double.NaN, 0) : (nllSum / positions, (int)positions);
+            return new EvaluationResult(
+                positions > 0 ? nllSum / positions : double.NaN,
+                positions > unkTargets ? knownSum / (positions - unkTargets) : double.NaN,
+                positions, unkTargets,
+                positions > 0 ? Math.Log(_vocab.Count) : double.NaN,
+                _vocab.Count);
         }
+    }
+
+    // Sliding-window scoring of one <bos>/<eos>-framed sequence: forward-only,
+    // every adjacent pair EXACTLY ONCE, with the pair's longest available
+    // left context (≤ ContextLen) — the layout training's left-aligned
+    // windows produce. Returns the summed clamped cross-entropy, the same
+    // sum over KNOWN targets only, the pair count and the <unk> target count.
+    private (double Sum, double KnownSum, int Count, int Unk) ScoreSequence(int[] seq)
+    {
+        double sum = 0, knownSum = 0;
+        int count = 0, unk = 0;
+        int len = seq.Length;
+        for (int m = 0; m + 1 < len; m++)
+        {
+            // Pair (seq[m] → seq[m+1]): window content seq[st..m+1) with
+            // st = max(0, m-ctx+1), left-aligned at position 0; the prediction
+            // lives at the window's LAST content position — exactly where a
+            // full-length training window carries it.
+            int st = Math.Max(0, m - _cfg.ContextLen + 1);
+            int winLen = m + 1 - st;
+            var x = new int[_cfg.ContextLen];
+            for (int j = 0; j < winLen; j++) x[j] = seq[st + j];
+            var cache = ForwardWindow(x, training: false);
+            int y = seq[m + 1];
+            double loss = -Math.Log(Math.Max(cache.Probs[winLen - 1][y], 1e-12));
+            sum += loss;
+            count++;
+            if (y == UnkId) unk++;
+            else knownSum += loss;
+        }
+        return (sum, knownSum, count, unk);
+    }
+
+    // ------------------------------------------------------------------
+    // Weight snapshots — restore-best for validation early stopping
+    // ------------------------------------------------------------------
+
+    private sealed class WeightSnapshot
+    {
+        public double[][] Wte = [], Wpe = [];
+        public List<BlockParams> Blocks = [];
+        public double[] LnFG = [], LnFB = [], ByteBias = [];
+        public bool HasByteBias;
+        public double LastLoss;
+    }
+
+    private WeightSnapshot TakeSnapshot()
+    {
+        var snap = new WeightSnapshot
+        {
+            Wte = Clone(_wte), Wpe = Clone(_wpe),
+            LnFG = [.. _lnFG], LnFB = [.. _lnFB],
+            HasByteBias = _byteBias is not null,
+            ByteBias = _byteBias is null ? [] : [.. _byteBias],
+            LastLoss = _lastLoss,
+        };
+        foreach (var b in _blocks) snap.Blocks.Add(CloneBlock(b));
+        return snap;
+    }
+
+    private void RestoreSnapshot(WeightSnapshot snap)
+    {
+        Copy(snap.Wte, _wte);
+        Copy(snap.Wpe, _wpe);
+        for (int i = 0; i < _blocks.Length && i < snap.Blocks.Count; i++) CopyBlock(snap.Blocks[i], _blocks[i]);
+        Array.Copy(snap.LnFG, _lnFG, _lnFG.Length);
+        Array.Copy(snap.LnFB, _lnFB, _lnFB.Length);
+        if (snap.HasByteBias && _byteBias is not null) Array.Copy(snap.ByteBias, _byteBias, _byteBias.Length);
+        _lastLoss = snap.LastLoss;
+    }
+
+    private static double[][] Clone(double[][] m)
+    {
+        var c = new double[m.Length][];
+        for (int r = 0; r < m.Length; r++) c[r] = [.. m[r]];
+        return c;
+    }
+
+    private static void Copy(double[][] src, double[][] dst)
+    {
+        for (int r = 0; r < dst.Length && r < src.Length; r++)
+            Array.Copy(src[r], dst[r], dst[r].Length);
+    }
+
+    private static BlockParams CloneBlock(BlockParams b) => new()
+    {
+        Ln1G = [.. b.Ln1G], Ln1B = [.. b.Ln1B],
+        Wq = Clone(b.Wq), Wk = Clone(b.Wk), Wv = Clone(b.Wv), Wo = Clone(b.Wo),
+        Bq = [.. b.Bq], Bk = [.. b.Bk], Bv = [.. b.Bv], Bo = [.. b.Bo],
+        Ln2G = [.. b.Ln2G], Ln2B = [.. b.Ln2B],
+        F1 = Clone(b.F1), F2 = Clone(b.F2),
+        Bf1 = [.. b.Bf1], Bf2 = [.. b.Bf2],
+    };
+
+    private static void CopyBlock(BlockParams src, BlockParams dst)
+    {
+        Array.Copy(src.Ln1G, dst.Ln1G, dst.Ln1G.Length);
+        Array.Copy(src.Ln1B, dst.Ln1B, dst.Ln1B.Length);
+        Copy(src.Wq, dst.Wq); Copy(src.Wk, dst.Wk); Copy(src.Wv, dst.Wv); Copy(src.Wo, dst.Wo);
+        Array.Copy(src.Bq, dst.Bq, dst.Bq.Length);
+        Array.Copy(src.Bk, dst.Bk, dst.Bk.Length);
+        Array.Copy(src.Bv, dst.Bv, dst.Bv.Length);
+        Array.Copy(src.Bo, dst.Bo, dst.Bo.Length);
+        Array.Copy(src.Ln2G, dst.Ln2G, dst.Ln2G.Length);
+        Array.Copy(src.Ln2B, dst.Ln2B, dst.Ln2B.Length);
+        Copy(src.F1, dst.F1); Copy(src.F2, dst.F2);
+        Array.Copy(src.Bf1, dst.Bf1, dst.Bf1.Length);
+        Array.Copy(src.Bf2, dst.Bf2, dst.Bf2.Length);
     }
 
     private int t => _cfg.ContextLen;
 
-    // Pads short contexts on the left with <bos> so the window is always
-    // exactly ContextLen long (positional embeddings are position-bound).
+    // Aligns the context LEFT (content at positions 0..n-1) and fills the
+    // tail with <pad> — the exact layout the training windows carry (short
+    // slices of the stream zero-padded to ContextLen). Left-aligned content
+    // matches how llama.cpp feeds prompts; the tail is hidden by causal
+    // attention, so only the positions a real prompt occupies are ever read.
+    // Truncates to the last ContextLen tokens when the context is longer.
+    // (Keeps its historical name; it no longer pads with <bos>.)
     private int[] PadTokens(int[] tokens)
     {
         int tlen = _cfg.ContextLen;
         if (tokens.Length >= tlen) return tokens[^tlen..];
-        var padded = new int[tlen];
-        int padCount = tlen - tokens.Length;
-        // Left-padded positions use the BOS embedding rather than PAD so the
-        // first real token keeps a sensible "beginning" signal.
-        Array.Fill(padded, BosId);
-        for (int i = 0; i < tokens.Length; i++)
-            padded[padCount + i] = tokens[i];
-        return padded;
+        var window = new int[tlen];
+        Array.Fill(window, PadId);
+        tokens.CopyTo(window, 0);
+        return window;
     }
 
     // ------------------------------------------------------------------
@@ -1666,6 +2187,12 @@ public sealed class TransformerLM
         public double[]? LnFB { get; set; }
         /// <summary>Rolling training corpus (sentences) carried across saves.</summary>
         public List<string>? Buffer { get; set; }
+        /// <summary>Rolling training corpus (pre-encoded dialogue blocks from
+        /// ObserveDialogue) carried across saves. Order between sentences and
+        /// dialogues is not preserved (dialogues re-enter after sentences) —
+        /// each dialogue is self-contained, so only the stream's local
+        /// neighborhood changes.</summary>
+        public List<List<int>>? Dialogues { get; set; }
         /// <summary>Total tokens the mind has fed the model.</summary>
         public long TokensObserved { get; set; }
         /// <summary>Training epochs completed before this snapshot.</summary>
@@ -1984,7 +2511,8 @@ public sealed class TransformerLM
                 }).ToList(),
                 LnFG = RV(_lnFG),
                 LnFB = RV(_lnFB),
-                Buffer = [.. _buffer],
+                Buffer = [.. _buffer.Select(b => b.Sentence).Where(s => s is not null).Select(s => s!)],
+                Dialogues = [.. _buffer.Select(b => b.Fragment).Where(f => f is not null).Select(f => f!.ToList())],
                 TokensObserved = _tokensObserved,
                 EpochsTrained = _epochsTrained,
                 LastLoss = _lastLoss,
@@ -2036,7 +2564,16 @@ public sealed class TransformerLM
 
                 _buffer.Clear();
                 if (dto.Buffer is not null)
-                    foreach (var s in dto.Buffer) _buffer.Enqueue(s);
+                    foreach (var s in dto.Buffer) _buffer.Enqueue(new BufferItem(s, null));
+                if (dto.Dialogues is not null && HasThinkTokens)
+                    foreach (var d in dto.Dialogues)
+                    {
+                        var fragment = d.ToArray();
+                        // A dialogue saved under an older vocabulary (no think
+                        // markers) would index out of range — skip such blocks.
+                        if (fragment.All(id => id >= 0 && id < _vocab.Count))
+                            _buffer.Enqueue(new BufferItem(null, fragment));
+                    }
                 _tokensObserved = dto.TokensObserved;
                 _epochsTrained = dto.EpochsTrained;
                 _lastLoss = dto.LastLoss;

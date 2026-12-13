@@ -35,11 +35,11 @@
 
 **Language & prediction** — `PredictNext(context, count = 5)` (hybrid n-gram + transformer), `ScoreFluency(text)`, `TrainDeepModel(epochs = 12 | TransformerTrainOptions)`, `GenerateChatTemplate(manifestJson = null)`, `ApplyChatTemplate(messages, template = null, tools = null, addGenerationPrompt = false, extraVariables = null)` (Python: `predict_next`, `score_fluency`, `train_deep_model`, `generate_chat_template`, `apply_chat_template`).
 
-**Web** (manual-only) — `ToolResult SearchWeb(query, focus = null)`, `ExploreUrl(url, focus = null)`, `ExploreWeb(url)` (Python: `search_web(query, max_results = 4, ...)`; `explore_url`; `ExploreWeb` has no Python twin).
+**Web** (manual-only) — `ToolResult SearchWeb(query, focus = null)`, `ExploreUrl(url, focus = null)`, `ExploreWeb(url)` (Python: `search_web(query, max_results = 4, ...)`; `explore_url`; `explore_web(url)` — the single-page reader, scheme-less urls accepted).
 
 **Identity** — `SetGender(identity, pronouns = null)`, `SetPronouns(set)`, `GenderIdentity`, `Pronouns`, `GenderClause`, `DescribeSelf()` (Python: `set_gender`, `set_pronouns`, `gender_identity` property, `describe_self`).
 
-**Misc** — `Tick()` (module decay/drive growth without a stimulus), `DetectLanguage(text)`, `SemanticSimilarity(a, b)`, `InvokeTool(name, args)`, `GenerateMedia(prompt, type, seconds, style)`, `Module<T>()`, `HasModule<T>()`, `AttachModule(module)` (rejects duplicate module names), `DetachModule<T>()`, `SetThinkingBudget(level, tokens)` (Python: `set_thinking_budget`, plus `set_reasoning_budget`/`set_reasoning_level` which are Python conveniences).
+**Misc** — `Tick()` (module decay/drive growth without a stimulus), `DetectLanguage(text)`, `SemanticSimilarity(a, b)`, `InvokeTool(name, args)`, `GenerateMedia(prompt, type, seconds, style)`, `Module<T>()`, `HasModule<T>()`, `AttachModule(module)` (rejects duplicate module names), `DetachModule<T>()`, `SetThinkingBudget(level, tokens)`, `Observe(text)` (runs the full cycle on a plain statement — the Python twin's `observe()`), `Stats()` (the mind as a plain dictionary — the Python twin's `stats()`; keys `name/cycles/facts/memories/goals_open/capabilities/personality/emotions/thinking/expression/learning`).
 
 **Persistence** — `Task SaveAsync(path = null)` / `Task LoadFromAsync(path)` (Python: the `SqliteMindStore.save(mind)`/`load(mind)` store plus `mind.to_dict()` / `Mind.from_dict(data)`), and `Dispose()`. See [32 — Persistence](32-persistence.md).
 
@@ -89,7 +89,7 @@ with MindBuilder.create("Aria").with_thinking().with_reasoning() \
 
 ## Python twin
 
-Behaviorally identical core: same cycle order, same first-module-wins contract, same option ladders. Differences worth knowing: Python returns reply **strings** from `ask` (C# returns full `MindResponse` objects — use `process` there); Python has a public `observe(text)` and an `EventBus` with replay; Python carries `to_dict`/`from_dict` snapshot helpers; C# carries `See`/`Hear` conveniences and `ProcessAsync`.
+Behaviorally identical core: same cycle order, same first-module-wins contract, same option ladders. Both twins now carry the same mind-level surface: `observe`/`Observe`, `stats()`/`Stats()`, the `See`/`Hear` conveniences (Python: `mind.see(description)` / `mind.hear(content)` — pass `data=` PNG/WAV bytes for real pixel/waveform analysis), and `ExploreWeb`/`explore_web`. Remaining differences worth knowing: Python returns reply **strings** from `ask` (C# returns full `MindResponse` objects — use `process` there); Python has an `EventBus` with replay; Python carries `to_dict`/`from_dict` snapshot helpers; C# carries `ProcessAsync`.
 
 ## Gotchas
 
