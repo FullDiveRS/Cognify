@@ -80,6 +80,7 @@ public static class ChatTemplateGenerator
     public static void VerifyExportedTemplate(string template, bool thinkingEnabled,
         bool wordTokenizerMode = true)
     {
+        var thinkMark = wordTokenizerMode ? "<think>" : "";
         var expected = thinkingEnabled
             ? (wordTokenizerMode ? "user hello<eos>assistant thought" : "user: hello<eos>assistant: thought:")
             : (wordTokenizerMode ? "user hello<eos>assistant" : "user: hello<eos>assistant:");
@@ -99,5 +100,65 @@ public static class ChatTemplateGenerator
             throw new JinjaException(
                 "generated chat template failed export self-verification: " +
                 $"expected {expected}, got {rendered}");
+
+        if (!thinkingEnabled) return;
+        // The effort selector: every level the ladder can name renders the
+        // effort line ahead of the cue (both Studio trigger strings fire).
+        foreach (var level in EffortScaleLevels)
+        {
+            var withEffort = ChatJinja.Render(template,
+                new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["messages"] = new List<object?>
+                    {
+                        new Dictionary<string, object?>(StringComparer.Ordinal)
+                        {
+                            ["role"] = "user",
+                            ["content"] = "hello",
+                        },
+                    },
+                    ["reasoning_effort"] = level,
+                });
+            var expectedEffort = wordTokenizerMode
+                ? $"user hello<eos>effort {level}<eos>assistant thought{thinkMark}"
+                : $"user: hello<eos>effort: {level}<eos>assistant: thought:";
+            if (withEffort != expectedEffort)
+                throw new JinjaException(
+                    "generated chat template failed effort self-verification: " +
+                    $"expected {expectedEffort}, got {withEffort}");
+        }
+        // The Qwen3-style off switch: the PLAIN cue (no "thought"), and the
+        // effort line must NOT appear even when a client also passes
+        // reasoning_effort.
+        var expectedOff = wordTokenizerMode ? "user hello<eos>assistant" : "user: hello<eos>assistant:";
+        var off = ChatJinja.Render(template,
+            new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["messages"] = new List<object?>
+                {
+                    new Dictionary<string, object?>(StringComparer.Ordinal)
+                    {
+                        ["role"] = "user",
+                        ["content"] = "hello",
+                    },
+                },
+                ["enable_thinking"] = false,
+                ["reasoning_effort"] = "max",
+            });
+        if (off != expectedOff)
+            throw new JinjaException(
+                "generated chat template failed enable_thinking=false " +
+                $"self-verification: expected {expectedOff}, got {off}");
+        if (off.Contains("effort", StringComparison.Ordinal))
+            throw new JinjaException(
+                "generated chat template leaked an effort line with " +
+                $"enable_thinking=false: {off}");
     }
+
+    /// <summary>The effort rungs the exported cue can name — the canonical
+    /// llama.cpp / Unsloth scale minus <c>none</c> (Cognify never emits
+    /// <c>minimal</c> as a thinking level, but the cue echoes any string a
+    /// client passes, so verification covers the full rung set).</summary>
+    public static IReadOnlyList<string> EffortScaleLevels { get; } =
+        new[] { "low", "medium", "high", "xhigh", "max" };
 }

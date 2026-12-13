@@ -1004,3 +1004,92 @@ Both suites stay green on every change (C# `dotnet test` — **791 tests** acros
 
 Determinism is seeded (`Seed = 42`); the only C# dependency is `Microsoft.Data.Sqlite`; CognifyPy uses the standard library only (zero runtime dependencies). License: MIT.
 
+
+
+## Unsloth Studio detection (thinking toggle + effort selector)
+
+Studio's `detect_reasoning_flags` scans only `tokenizer.chat_template`. The
+generated cue for thinking minds contains both `enable_thinking` and
+`reasoning_effort`; the quoted level names in the exported template equal the
+thinking ladder of the mind's ceiling, because the exporter clamps the
+reasoning ladder in the embedded manifest into the thinking ladder (the GGUF
+is frozen weights — extra rungs would be un-honorable). Rendered shapes
+(word mode default, byte mode keeps colons; joins use the `<eos>` training
+boundary, not a newline):
+
+| variables | render |
+| --- | --- |
+| none | `user hello<eos>assistant thought` (byte-identical to the pre-effort template) |
+| `reasoning_effort=high` | `user hello<eos>effort high<eos>assistant thought` |
+| `enable_thinking=false` (+ any effort) | `user hello<eos>assistant` — no effort line |
+
+Export: run `TrainDeepModel` first, then
+`MindExporter.ExportGgufForLlamaCpp(mind, path, new ExportOptions {
+LlamaCppContextLength = 128 });` (builder:
+`WithTransformer(c => c with { ContextLen = 64 })` sets the trained window;
+the exporter interpolates positions up to the exported one).
+
+Training requirement: `EffortTrainingLines.Generate()` (Core) produces
+`effort <level>` + `assistant thought …` pairs with thoughts of increasing
+length — observe them like chat lines so `effort` and every rung reach the
+vocabulary and the pairing gives the selector actual behavioral effect.
+`scripts/check_unsloth_detection.py <gguf>` re-implements Studio's scan and
+fails when a thinking mind would not show the toggle+selector pair.
+
+#### Dialogue arcs — training the whole think protocol (`ObserveDialogue`)
+
+Flat line pairs teach the words; the exported cue needs the WHOLE turn
+structure as one training block. `EffortTrainingLines.GenerateArcs()`
+(Core) builds structured arcs — user turn, optional `effort <level>` line,
+the `assistant thought` cue, a thought that grows with the effort rung, and
+the answer — and `mind.ObserveDialogue(user, thought, answer, effort)`
+(`TransformerLM.ObserveDialogue`, word mode only) lands each arc in the
+training buffer as ONE contiguous fragment with the think markers inserted
+as tokens. It carries the `user ` role prefix — the same surface the chat
+template renders (`{{ role }} {{ content }}<eos>`) — so the deployed prompt
+is in-distribution token for token. A `null` thought trains the
+direct-answer arc (bare `assistant` cue → answer) that
+`enable_thinking=false` renders.
+
+`TransformerTrainOptions.BoundaryWindowCopies` (default 2) guarantees each
+structural boundary a full-length window every epoch, in BOTH deployment
+layouts (the arc alone — a conversation's first message — and the arc with
+stream history behind it): the bare assistant cue (→ the answer's first
+word), the think-open marker (`<think>` → the thought's first word — the
+template puts `<think>` IN the prompt, so generation starts there), the
+think-close marker (→ the answer's first word), and the fragment's last
+token (→ the closing `<eos>`). Think-close windows that cannot hold the
+user turn (arc longer than the context) are skipped — they teach the answer
+marginally and drown the discriminating short-arc signal; the transition
+transfers from the short arcs instead. Thought material is fixed per effort
+rung (`ThoughtPool`, 4-word phrases in fixed order): a cycled pool makes
+every phrase transition ambiguous and the model never closes its thought.
+
+`Score(text)` returns the mean per-token log-probability of a text under
+the neural model (0 = no opinion, closer to 0 from below = more natural) —
+the fluency score `Mind.ScoreFluency` uses for the neural/n-gram hybrid.
+
+Export notes for the think protocol (word mode):
+
+- The six word-mode specials — `<pad> <unk> <bos> <eos> <think> </think>` —
+  are exported as SINGLE GGUF pieces. llama.cpp matches special tokens by
+  exact string BEFORE its GPT-2 pre-tokenizer runs; as normal pieces the
+  pre-regex shreds `<think>` into untrained byte fragments and every
+  rendered cue arrives mangled.
+- `<think>` is typed CONTROL (input matching); `</think>` is typed NORMAL —
+  llama.cpp's sampler refuses to emit CONTROL tokens, so a control-typed
+  close marker can never be generated (measured: `</think>` top-1 at ~0.77
+  probability at the thought-close decision, silently dropped). Prompts
+  never contain `</think>` in the think protocol, and the reasoning parser
+  splits the generated TEXT on the literal string, so nothing is lost.
+- The untied output head keeps full rows on `<eos>`, `<think>` and
+  `</think>` (the model must end replies and close thoughts), mirrors each
+  trained row onto the Ġ twin, squashes the bare twins, and zero-rows the
+  byte/intermediate pieces.
+- Train the arcs to convergence BEFORE exporting: the prose held-out loss
+  stalls long before the dialogue protocol does. As a working recipe, the
+  model workshop (`scripts/fino_train`) uses ~150 epochs with
+  `BoundaryWindowCopies = 3` at Dim 32 / Layers 1 / ContextLen 24 — a plain
+  arc plus cue fits a 24-token window whole. Then verify by serving:
+  `reasoning_content` should carry the thought, `content` the answer, and
+  `reasoning_effort` should stretch the thought.

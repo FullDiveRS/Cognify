@@ -406,17 +406,20 @@ public static class LlamaCppGgufExporter
     /// </summary>
     private static float[] InterpolatePositions(float[] trained, int srcCtx, int dstCtx, int dim)
     {
+        // CAUTION: a naive pi-style rescale (i * (src-1)/(dst-1)) maps EVERY
+        // serving position inside the trained window to source ~0.0x — at
+        // 24→2048 the whole prompt shares near-position-0 embeddings, the
+        // model loses token order and the served GGUF degrades into pool
+        // loops (in-process it closes at P(</think>)≈0.99 — the weights were
+        // fine, the positions were destroyed). The trained rows are
+        // therefore kept VERBATIM: serving prompts only need positions
+        // < the trained context for the protocol arcs; rows beyond it are
+        // flat-extended from the last trained row.
         var result = new float[dstCtx * dim];
-        for (int i = 0; i < dstCtx; i++)
-        {
-            double s = (double)i * (srcCtx - 1) / (dstCtx - 1);
-            int i0 = (int)s;
-            int i1 = Math.Min(i0 + 1, srcCtx - 1);
-            double t = s - i0;
-            int b0 = i0 * dim, b1 = i1 * dim, b = i * dim;
-            for (int d = 0; d < dim; d++)
-                result[b + d] = (float)((1 - t) * trained[b0 + d] + t * trained[b1 + d]);
-        }
+        int copy = Math.Min(srcCtx, dstCtx) * dim;
+        Array.Copy(trained, result, copy);
+        for (int i = Math.Min(srcCtx, dstCtx); i < dstCtx; i++)
+            Array.Copy(trained, (srcCtx - 1) * dim, result, i * dim, dim);
         return result;
     }
 
@@ -462,6 +465,7 @@ public static class LlamaCppGgufExporter
         var modules = mind.Modules.Select(m => m.Name).ToList();
         bool Has(string module) => modules.Contains(module);
 
+        var thinkingLevels = EffortLevels(mind.Config.Thinking.Ceiling);
         var thinking = new Dictionary<string, object?>
         {
             // Module presence is the truth — a mind built without WithThinking
@@ -473,20 +477,35 @@ public static class LlamaCppGgufExporter
             // level names llama.cpp's --reasoning-effort expects) and the
             // token budget each level buys — clients can implement the
             // levels directly from /props.
-            ["levels"] = EffortLevels(mind.Config.Thinking.Ceiling),
+            ["levels"] = thinkingLevels,
             ["budget"] = mind.Config.Thinking.TokensFor(mind.Config.Thinking.Level),
             ["budgets"] = BudgetLadder(mind.Config.Thinking.Ceiling,
                 mind.Config.Thinking.TokensFor),
         };
+        // Unsloth Studio scans the TEMPLATE TEXT for quoted level names and
+        // unions every ladder it finds; a reasoning ceiling ABOVE the
+        // thinking ceiling would advertise rungs the exported model cannot
+        // honor (the GGUF holds frozen weights — the runtime reasoning loop
+        // does not ship). The template manifest therefore clamps the
+        // reasoning ladder and current level into the thinking ladder; the
+        // KV keys above keep the true reasoning ceiling. Lower reasoning
+        // ceilings stay honest (a subset union-adds nothing).
+        var reasoningLevels = EffortLevels(mind.Config.Reasoning.Ceiling)
+            .Where(l => thinkingLevels.Contains(l)).ToList();
+        var reasoningLevel = thinkingLevels.Contains(EffortName(mind.Config.Reasoning.Level))
+            ? EffortName(mind.Config.Reasoning.Level)
+            : thinkingLevels[^1];
         var reasoning = new Dictionary<string, object?>
         {
             ["enabled"] = Has("reasoning") && mind.Config.Reasoning.Enabled,
-            ["level"] = EffortName(mind.Config.Reasoning.Level),
+            ["level"] = reasoningLevel,
             ["ceiling"] = mind.Config.Reasoning.Ceiling.ToString().ToLowerInvariant(),
-            ["levels"] = EffortLevels(mind.Config.Reasoning.Ceiling),
+            ["levels"] = reasoningLevels,
             ["budget"] = mind.Config.Reasoning.TokensFor(mind.Config.Reasoning.Level),
             ["budgets"] = BudgetLadder(mind.Config.Reasoning.Ceiling,
-                mind.Config.Reasoning.TokensFor),
+                    mind.Config.Reasoning.TokensFor)
+                .Where(kv => thinkingLevels.Contains(kv.Key))
+                .ToDictionary(kv => kv.Key, kv => kv.Value),
         };
         var capabilities = new Dictionary<string, object?>
         {

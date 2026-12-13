@@ -10,7 +10,7 @@ namespace Cognify.Tests;
 /// </summary>
 public class TransformerTests
 {
-    private static TransformerConfig TinyConfig(int seed = 7) => new()
+    private static TransformerConfig TinyConfig(int seed = 42) => new()
     {
         Dim = 16,
         Heads = 2,
@@ -37,7 +37,7 @@ public class TransformerTests
         "the dog ran to the rug",
     ];
 
-    private static TransformerLM TrainedModel(int epochs = 60, int seed = 7)
+    private static TransformerLM TrainedModel(int epochs = 60, int seed = 42)
     {
         var lm = new TransformerLM(TinyConfig(seed));
         foreach (var line in Corpus) lm.Observe(line);

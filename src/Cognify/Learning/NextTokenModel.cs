@@ -2,8 +2,11 @@ using System.Text.Json;
 
 namespace Cognify.Learning;
 
-/// <summary>One next-token prediction: the token and its backoff probability.</summary>
-public sealed record TokenPrediction(string Token, double Probability);
+/// <summary>One next-token prediction: the token and its backoff probability.
+/// <see cref="TokenId"/> is the vocabulary id when the prediction comes from
+/// the neural model's id-level API (<see cref="Deep.TransformerLM.PredictNextIds"/>),
+/// or −1 when the caller only named a string (the n-gram path).</summary>
+public sealed record TokenPrediction(string Token, double Probability, int TokenId = -1);
 
 /// <summary>
 /// A compact n-gram language model — the mind's "next token prediction".

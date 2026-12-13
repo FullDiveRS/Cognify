@@ -110,7 +110,10 @@ public static class ChatJinja
     /// capability-manifest <c>set</c> (renders nothing; extractable from
     /// llama-server's GET /props), an optional OpenAI-style tools block,
     /// <c>role: content</c> lines, and the assistant cue — which honors
-    /// Qwen3's <c>enable_thinking</c> kwarg when the mind thinks.
+    /// Qwen3's <c>enable_thinking</c> kwarg and Unsloth Studio's
+    /// <c>reasoning_effort</c> selector when the mind thinks (the cue's
+    /// template text contains both trigger strings; with no variables the
+    /// render is unchanged).
     /// <paramref name="manifestJson"/> = null (the runtime default) omits
     /// the manifest line; <paramref name="toolsBlock"/>=false drops the
     /// tools branch (minds without the tools capability get a template that

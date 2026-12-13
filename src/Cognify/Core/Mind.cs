@@ -1467,6 +1467,36 @@ public sealed class Mind : IDisposable
     }
 
     /// <summary>
+    /// Observes one structured dialogue turn — the chat shape the exported
+    /// chat template and llama.cpp actually produce: user turn, optional
+    /// <c>effort &lt;level&gt;</c> line, <c>assistant thought</c> cue with
+    /// the think markers around <paramref name="thought"/>, then the answer.
+    /// The neural model keeps the turn CONTIGUOUS (one training block, see
+    /// <see cref="Cognify.Learning.Deep.TransformerLM.ObserveDialogue"/>) so
+    /// windows can cover the full arc and generation learns to close the
+    /// thought before speaking; the n-gram model sees the same turn as flat
+    /// lines. Pass a null <paramref name="thought"/> to train the
+    /// direct-answer arc (<c>enable_thinking=false</c>). Word-tokenizer
+    /// minds only. This is how a mind prepared for GGUF export should
+    /// absorb its chat corpus — see <see cref="EffortTrainingLines.GenerateArcs"/>
+    /// for ready-made effort-laddered arcs.
+    /// </summary>
+    public void ObserveDialogue(string user, string? thought, string answer,
+        string? effort = null)
+    {
+        LanguageModel.Observe($"user {user}");
+        if (!string.IsNullOrWhiteSpace(effort)) LanguageModel.Observe($"effort {effort}");
+        if (string.IsNullOrWhiteSpace(thought)) LanguageModel.Observe($"assistant {answer}");
+        else
+        {
+            LanguageModel.Observe($"assistant thought {thought}");
+            LanguageModel.Observe($"assistant {answer}");
+        }
+        NeuralLanguageModel.ObserveDialogue(user, thought, answer, effort);
+        _ = NeuralLanguageModel.AutoTrain(); // no-op until ShouldAutoTrain
+    }
+
+    /// <summary>
     /// Next-token prediction: what would the mind say AFTER these words?
     /// Returns the top candidate tokens with normalized probabilities, best
     /// first. A HYBRID: the n-gram model contributes exact local statistics,
