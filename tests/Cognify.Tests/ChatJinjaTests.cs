@@ -568,7 +568,7 @@ public class ChatJinjaGoldenTests
         var rendered = ChatJinja.Render(template,
             D(("messages", new List<object?>())));
         Assert.DoesNotContain("cognify_manifest", rendered);
-        Assert.Equal("assistant thought<think>", rendered);
+        Assert.Equal("assistant thought", rendered);
         var start = template.IndexOf("cognify_manifest = '", StringComparison.Ordinal)
                     + "cognify_manifest = '".Length;
         var end = template.IndexOf("' %}", start, StringComparison.Ordinal);
@@ -635,7 +635,7 @@ public class ChatJinjaMindTests
     public void Thinking_mind_cue_and_kwarg()
     {
         var mind = MakeMind(thinking: true);
-        Assert.Equal("user hello<eos>assistant thought<think>",
+        Assert.Equal("user hello<eos>assistant thought",
             mind.ApplyChatTemplate(new object?[] { ("user", "hello") }));
         Assert.Equal("user hello<eos>assistant",
             mind.ApplyChatTemplate(new object?[] { ("user", "hello") },
@@ -727,7 +727,7 @@ public class ChatJinjaMindTests
         var template = gguf.Metadata["tokenizer.chat_template"].AsString();
 
         // The built-in engine renders the file it ships with.
-        Assert.Equal("user hello<eos>assistant thought<think>",
+        Assert.Equal("user hello<eos>assistant thought",
             ChatJinja.Render(template,
                 new Dictionary<string, object?>(StringComparer.Ordinal)
                 {
@@ -754,7 +754,7 @@ public class ChatJinjaMindTests
                 }));
 
         // Mind default (no manifest line) matches the exported tail.
-        Assert.Equal("user hello<eos>assistant thought<think>",
+        Assert.Equal("user hello<eos>assistant thought",
             mind.ApplyChatTemplate(new object?[] { ("user", "hello") }));
     }
 }
@@ -787,7 +787,7 @@ public class ChatTemplateGenerationTests
     {
         var on = MakeMind(thinking: true).GenerateChatTemplate();
         Assert.Contains("enable_thinking is defined", on);
-        Assert.Contains("assistant thought<think>", on);
+        Assert.Contains("assistant thought", on);
         var off = MakeMind(thinking: false).GenerateChatTemplate();
         Assert.DoesNotContain("enable_thinking", off);
         Assert.EndsWith("assistant", off);
@@ -844,7 +844,7 @@ public class ChatTemplateGenerationTests
     }
 
     private static string thinkingCue(Mind mind) =>
-        mind.Thinking?.Enabled == true ? "assistant thought<think>" : "assistant";
+        mind.Thinking?.Enabled == true ? "assistant thought" : "assistant";
 
     [Fact]
     public void Deterministic_bytes()
@@ -882,7 +882,7 @@ public class ChatTemplateGenerationTests
     {
         var mind = MakeMind();
         var out_ = mind.ApplyChatTemplate(new object?[] { ("user", "hello") });
-        Assert.Equal("user hello<eos>assistant thought<think>", out_);
+        Assert.Equal("user hello<eos>assistant thought", out_);
         Assert.Equal(out_, Render(mind.GenerateChatTemplate(),
             D(("messages", new List<object?>
             {
@@ -899,7 +899,7 @@ public class ChatTemplateGenerationTests
     {
         var template = MakeMind().GenerateChatTemplate();
         ChatTemplateGenerator.VerifyExportedTemplate(template, thinkingEnabled: true);
-        var doctored = template.Replace("assistant thought<think>", "assistant");
+        var doctored = template.Replace("assistant thought", "assistant");
         Assert.Contains("self-verification",
             Assert.Throws<JinjaException>(() =>
                 ChatTemplateGenerator.VerifyExportedTemplate(doctored,
@@ -948,7 +948,7 @@ public class ChatTemplateGenerationTests
         Assert.Contains("clock", template);
 
         // it still renders the mind's own format through the built-in engine
-        Assert.Equal("user hello<eos>assistant thought<think>",
+        Assert.Equal("user hello<eos>assistant thought",
             ChatJinja.Render(template,
                 new Dictionary<string, object?>(StringComparer.Ordinal)
                 {

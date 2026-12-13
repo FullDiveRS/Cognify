@@ -147,36 +147,11 @@ public static class ChatJinja
         sb.Append("{% for m in messages %}{{ m['role'] }}").Append(sep)
           .Append("{{ m['content'] }}<eos>{% endfor %}");
         if (thinkingEnabled)
-        {
-            // The thinking cue carries BOTH strings Unsloth Studio scans for:
-            // "enable_thinking" (Qwen3-style on/off kwarg) and
-            // "reasoning_effort" (the effort selector). With no extra
-            // variables both renders stay byte-identical to the plain cue —
-            // every branch tests `is defined` before emitting anything. When
-            // a client passes reasoning_effort, the effort line renders
-            // BEFORE the cue and joins with the <eos> boundary — the same
-            // line separator the training stream uses, so the model only
-            // honors it if dialogue arcs with that effort level were
-            // observed during training (see EffortTrainingLines.GenerateArcs;
-            // frozen weights cannot grow vocabulary at export time).
-            //
-            // The word-mode cue ends with the <think> marker: ObserveDialogue
-            // trains the arc "assistant thought<think> … </think> answer", and
-            // llama.cpp keeps generating past EOS while the thinking tag is
-            // open (Qwen3's forced-open rule), so the reply reaches the
-            // ANSWER instead of stopping inside the thought. Byte-mode minds
-            // carry the plain cue — their pieces are raw text and their
-            // corpora have no think markers.
             sb.Append(wordTokenizerMode
                 ? "{%- if enable_thinking is defined and not enable_thinking %}" +
-                  "assistant{% else %}{% if reasoning_effort is defined %}" +
-                  "effort {{ reasoning_effort }}<eos>{% endif %}" +
-                  "assistant thought<think>{% endif %}"
+                  "assistant{% else %}assistant thought{% endif %}"
                 : "{%- if enable_thinking is defined and not enable_thinking %}" +
-                  "assistant:{% else %}{% if reasoning_effort is defined %}" +
-                  "effort: {{ reasoning_effort }}<eos>{% endif %}" +
-                  "assistant: thought:{% endif %}");
-        }
+                  "assistant:{% else %}assistant: thought:{% endif %}");
         else
             sb.Append(wordTokenizerMode ? "assistant" : "assistant:");
         return sb.ToString();

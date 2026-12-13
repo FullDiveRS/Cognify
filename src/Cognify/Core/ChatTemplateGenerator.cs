@@ -76,22 +76,13 @@ public static class ChatTemplateGenerator
     /// render the mind's own format through the built-in engine byte-exactly
     /// before it is written into a GGUF — a manifest <c>set</c> or provenance
     /// comment that leaks into the render, or a broken tools/thinking branch,
-    /// aborts the export. Thinking-enabled templates are additionally
-    /// rendered with every <c>reasoning_effort</c> level (the cue must emit
-    /// the effort line before itself, then the cue with the think-open
-    /// marker llama.cpp needs to keep generating until the answer) and with
-    /// <c>enable_thinking=false</c> (the plain cue, no effort line, no think
-    /// marker) — the same triggers Unsloth Studio's template scan keys on.
-    /// Word-mode minds end the cue with <c>&lt;think&gt;</c> — the marker
-    /// ObserveDialogue trains as a vocabulary token; byte-mode minds keep
-    /// the colon-less plain cue.</summary>
+    /// aborts the export.</summary>
     public static void VerifyExportedTemplate(string template, bool thinkingEnabled,
         bool wordTokenizerMode = true)
     {
         var thinkMark = wordTokenizerMode ? "<think>" : "";
         var expected = thinkingEnabled
-            ? (wordTokenizerMode ? "user hello<eos>assistant thought" + thinkMark
-                                 : "user: hello<eos>assistant: thought:")
+            ? (wordTokenizerMode ? "user hello<eos>assistant thought" : "user: hello<eos>assistant: thought:")
             : (wordTokenizerMode ? "user hello<eos>assistant" : "user: hello<eos>assistant:");
         var rendered = ChatJinja.Render(template,
             new Dictionary<string, object?>(StringComparer.Ordinal)

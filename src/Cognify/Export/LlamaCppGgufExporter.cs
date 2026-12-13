@@ -131,16 +131,11 @@ public static class LlamaCppGgufExporter
         var pieceKinds = new List<OutputRowKind>();
         if (wordMode)
         {
-            // Specials (including the word-mode think markers) are exported
-            // as SINGLE pieces — llama.cpp matches them by exact string
-            // before its pre-tokenizer runs, which is the ONLY way a tag
-            // like <think> survives a prompt intact (as a normal piece the
-            // GPT-2 pre-regex splits it into untrained byte fragments).
             pieces.EnsureCapacity(vocab.Count * 2);
             data.EnsureCapacity(vocab.Count * 2 * embDim);
             for (int id = 0; id < vocab.Count; id++)
             {
-                bool special = id < 6;   // <pad> <unk> <bos> <eos> <think> </think>
+                bool special = id < 4;   // <pad> <unk> <bos> <eos>
                 pieces.Add(special ? vocab[id] : ByteEncode(vocab[id], leadingSpace: true));
                 data.AddRange(wte.Data[(id * embDim)..((id + 1) * embDim)]);
                 pieceKinds.Add(special ? OutputRowKind.Special : OutputRowKind.GForm);
@@ -223,10 +218,7 @@ public static class LlamaCppGgufExporter
             float scale = pieceKinds[i] switch
             {
                 OutputRowKind.GForm => 1f,
-                // The model must END replies (eos) and OPEN/CLOSE thoughts
-                // (the think markers — </think> closes the thought so the
-                // answer follows; llama.cpp's reasoning parser splits on it).
-                OutputRowKind.Special when pieces[i] is "<eos>" or "<think>" or "</think>" => 1f,
+                OutputRowKind.Special when pieces[i] == "<eos>" => 1f,   // the model must end its replies
                 OutputRowKind.Special => SquashScale,
                 OutputRowKind.Bare => SquashScale,
                 _ => 0f,   // untrained byte / intermediate piece
@@ -238,10 +230,8 @@ public static class LlamaCppGgufExporter
             }
             // Trained row of this piece: specials and byte-mode words keep
             // their id; word-mode pairs share the trained row of vocab id
-            // 6 + (i-6)/2 (the Ġ twin and the bare twin of one trained word;
-            // ids 0..5 are the six word-mode specials, emitted as single
-            // pieces).
-            int trainedRow = wordMode && i >= 6 ? 6 + (i - 6) / 2 : i;
+            // 4 + (i-4)/2 (the Ġ twin and the bare twin of one trained word).
+            int trainedRow = wordMode && i >= 4 ? 4 + (i - 4) / 2 : i;
             var row = wte.Data[(trainedRow * embDim)..((trainedRow + 1) * embDim)];
             for (int c = 0; c < embDim; c++)
                 outputData.Add(scale * row[c]);
@@ -723,20 +713,7 @@ public static class LlamaCppGgufExporter
         var types = new List<int>(pieces.Count);
         foreach (var piece in pieces)
         {
-            // <think> is a CONTROL token like <eos>: llama.cpp matches
-            // specials by exact string before the GPT-2 pre-tokenizer runs,
-            // which is what keeps a rendered cue's <think> intact (as normal
-            // pieces the regex shreds the tag). </think> however must stay
-            // NORMAL: the server's sampler refuses to emit CONTROL tokens,
-            // so a control-typed close marker can never be generated — the
-            // model wants it (top-1, ~0.77 probability at the thought-close
-            // decision) and the sampler silently drops it. Prompts never
-            // contain </think> in the think protocol, so input matching is
-            // irrelevant for it; detokenization is type-independent, and the
-            // reasoning parser splits the generated TEXT on the literal
-            // "</think>" either way.
-            bool special = piece is "<pad>" or "<unk>" or "<bos>" or "<eos>"
-                or "<think>";
+            bool special = piece is "<pad>" or "<unk>" or "<bos>" or "<eos>";
             types.Add(!special ? TokenNormal
                 : piece == "<unk>" ? TokenUnknown : TokenControl);
         }

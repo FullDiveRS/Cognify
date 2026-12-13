@@ -438,7 +438,7 @@ public class ExportTests : IDisposable
         var template = gguf.Metadata["tokenizer.chat_template"].AsString();
         Assert.Contains("tools | tojson", template);
         Assert.Contains("enable_thinking", template);        // Qwen3-style kwarg honored
-        Assert.Contains("assistant thought<think>", template); // thinking mind's cue (word tokenizer: no punctuation)
+        Assert.Contains("assistant thought", template);      // thinking mind's cue (word tokenizer: no punctuation)
 
         // The capability manifest rides inside the template (a Jinja set, no
         // render output) and agrees with the KV metadata.
@@ -525,9 +525,7 @@ public class ExportTests : IDisposable
         int vocab = mind.NeuralLanguageModel.VocabularySize;
         var tokens = gguf.Metadata["tokenizer.ggml.tokens"].AsStringArray();
         int exportVocab = tokens.Count;
-        // 6 word-mode specials (single pieces) + Ġ/bare twins for the words
-        // + the byte alphabet + learned intermediates.
-        Assert.True(exportVocab >= 6 + 2 * (vocab - 6) + 256,
+        Assert.True(exportVocab >= 4 + 2 * (vocab - 4) + 256,
             $"export vocab too small for words+bytes: {exportVocab}");
         Assert.Equal(new long[] { exportVocab, cfg.Dim },
             gguf.Tensors.Single(t => t.Name == "token_embd.weight").Shape);
@@ -540,15 +538,12 @@ public class ExportTests : IDisposable
         Assert.Equal(new long[] { exportVocab, cfg.Dim },
             gguf.Tensors.Single(t => t.Name == "output.weight").Shape);   // untied head, same [V, D]
 
-        // Tokenizer: token count == embedding rows, specials verbatim (the
-        // word-mode think markers among them — CONTROL tokens must survive
-        // llama.cpp's pre-tokenizer), words byte-unicode with a leading Ġ,
-        // merges rebuild the first word.
-        Assert.Equal(new[] { "<pad>", "<unk>", "<bos>", "<eos>", "<think>", "</think>" },
-            tokens.Take(6).ToArray());
-        Assert.StartsWith("Ġ", tokens[6], StringComparison.Ordinal);
+        // Tokenizer: token count == embedding rows, specials verbatim, words
+        // byte-unicode with a leading Ġ, merges rebuild the first word.
+        Assert.Equal(new[] { "<pad>", "<unk>", "<bos>", "<eos>" }, tokens.Take(4).ToArray());
+        Assert.StartsWith("Ġ", tokens[4], StringComparison.Ordinal);
         // the duplicate spelling: every Ġ-word is followed by its bare form
-        Assert.Equal(tokens[6][1..], tokens[7], StringComparer.Ordinal);
+        Assert.Equal(tokens[4][1..], tokens[5], StringComparer.Ordinal);
         Assert.Equal(2u, gguf.Metadata["tokenizer.ggml.bos_token_id"].AsUInt32());
         Assert.Equal(3u, gguf.Metadata["tokenizer.ggml.eos_token_id"].AsUInt32());
         var merges = gguf.Metadata["tokenizer.ggml.merges"].AsStringArray();
@@ -575,10 +570,7 @@ public class ExportTests : IDisposable
         var rank = new Dictionary<string, int>(StringComparer.Ordinal);
         for (int i = 0; i < merges.Count; i++) rank[merges[i]] = i;
         foreach (var piece in tokens.Where(p => p.Length > 1 &&
-                                                p is not ("<pad>" or "<unk>" or "<bos>" or "<eos>"
-                                                    or "<think>" or "</think>")))
-        // (the think markers are CONTROL tokens — matched by exact string in
-        // llama.cpp before any BPE runs — so they need no composition path)
+                                                p is not ("<pad>" or "<unk>" or "<bos>" or "<eos>")))
         {
             var syms = new List<string>(piece.Select(c => c.ToString()));
             while (syms.Count > 1)
