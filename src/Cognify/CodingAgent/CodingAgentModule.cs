@@ -30,6 +30,22 @@ public sealed class CodingAgentModule : CognitiveModuleBase
     /// <inheritdoc />
     public override int Order => 16;   // perception band, after code
 
+    /// <summary>ROUND 23 — the addon bundle: agent mode, patch journal,
+    /// workspace map, review notes, test report parser, command allowlist.</summary>
+    public AgentBundle Addons { get; } = new();
+
+    /// <summary>Agent mode — run a full task: plan, draft, audit, revise,
+    /// verify, report. Every run is recorded in the journal and its file
+    /// in the workspace map.</summary>
+    public AgentRun RunTask(string task, int cycle)
+    {
+        var run = Addons.Agent.Run(task, cycle);
+        Addons.Journal.Record(cycle, "agent-run",
+            $"{run.TaskKind} in {run.Language} — {run.Steps.Count} step(s)");
+        Addons.Workspace.AddFile(run.FileName, run.Language, run.Code.Split('\n').Length);
+        return run;
+    }
+
     /// <inheritdoc />
     public override void Process(CognitiveContext context)
     {
@@ -39,42 +55,16 @@ public sealed class CodingAgentModule : CognitiveModuleBase
         if (text.Length == 0) return;
         if (!Triggers.IsMatch(text)) return;
 
-        string language = DetectLanguage(text);
-        string task = DetectTask(text);
-        var trace = new List<string>
-        {
-            $"plan: {task} in {language} — {text.Trim()[..Math.Min(80, text.Trim().Length)]}",
-        };
+        // ROUND 23: the band loop is agent mode — one runner, recorded.
+        var run = RunTask(text, context.Cycle);
 
-        string code = DraftCode(text, language, task);
-        trace.Add($"draft: {code.Split('\n').Length} lines scaffolded");
-
-        var findings = AuditCode(code, language);
-        trace.Add($"audit: {findings.Count} finding(s)");
-
-        var (revised, applied) = ReviseCode(code, findings);
-        if (applied.Count > 0) trace.Add("revise: " + string.Join("; ", applied));
-        findings = AuditCode(revised, language);
-
-        string? verifyError = null;
-        if (language == "python")
-        {
-            verifyError = VerifyPython(revised);
-            trace.Add(verifyError is null
-                ? "verify: syntax gate not available here (run the CognifyPy twin's compile check)"
-                : $"verify: syntax error — {verifyError}");
-        }
-
-        string summary = language == "python"
-            ? $"{char.ToUpper(task[0])}{task[1..]} scaffold for {language}: audited, {applied.Count} fix(es) applied ({code.Split('\n').Length} lines). Run it through your toolchain to verify — the compile() gate lives in the CognifyPy twin."
-            : $"{char.ToUpper(task[0])}{task[1..]} scaffold for {language}: audited, {applied.Count} fix(es) applied ({code.Split('\n').Length} lines).";
-
-        context.Bag["coding_agent.trace"] = trace;
-        context.Bag["coding_agent.code"] = revised;
-        context.Bag["coding_agent.findings"] = findings.Select(f => $"{f.Severity}: line {f.Line} {f.Message}").ToList();
-        context.Response = new ResponseDraft(summary + " Here is the draft:\n" + revised,
-            verifyError is null ? 0.85 : 0.5, 862, "coding-agent");
+        context.Bag["coding_agent.trace"] = run.Steps;
+        context.Bag["coding_agent.code"] = run.Code;
+        context.Bag["coding_agent.findings"] = run.Findings;
+        context.Response = new ResponseDraft(run.Report,
+            run.VerifyError is null ? 0.85 : 0.5, 862, "coding-agent");
     }
+
 
     /// <summary>Detects the requested language (python by default).</summary>
     public static string DetectLanguage(string text)

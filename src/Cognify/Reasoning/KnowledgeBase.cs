@@ -109,8 +109,25 @@ public sealed class KnowledgeBase
     }
 
     /// <summary>Queries facts; pass null for any field to use a wildcard.</summary>
+    private readonly Dictionary<string, int> _access = new(StringComparer.OrdinalIgnoreCase);
+
+    // ROUND 22 addon — access tracking: which subjects the mind keeps
+    // coming back to, so recall can be prioritized honestly.
+    public int Touch(string subject)
+    {
+        if (subject is not null)
+            _access[subject] = _access.GetValueOrDefault(subject) + 1;
+        return _access.GetValueOrDefault(subject);
+    }
+
+    public IReadOnlyList<string> MostAccessed(int n = 3)
+        => _access.OrderByDescending(kv => kv.Value).ThenBy(kv => kv.Key, StringComparer.Ordinal)
+              .Take(n).Select(kv => kv.Key).ToList();
+
     public IReadOnlyList<Fact> Query(string? subject, string? predicate, string? obj)
     {
+        if (subject is not null)
+            _access[subject] = _access.GetValueOrDefault(subject) + 1;
         lock (_gate)
         {
             IEnumerable<Fact> source = _facts;

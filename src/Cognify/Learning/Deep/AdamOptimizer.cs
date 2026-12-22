@@ -45,9 +45,14 @@ public sealed class AdamOptimizer
     /// <summary>
     /// One Adam step on a matrix parameter. <paramref name="grad"/> must have
     /// the same shape as <paramref name="param"/>; the update is applied in place.
+    /// <paramref name="weightDecay"/> adds the DECOUPLED AdamW term
+    /// (<c>lr * wd * p</c>, Loshchilov &amp; Hutter 2019 — decay acts on the
+    /// weight directly, not through the moments); 0 keeps plain Adam.
     /// </summary>
-    public void Step(string key, double[][] param, double[][] grad, double learningRate)
+    public void Step(string key, double[][] param, double[][] grad, double learningRate,
+        double weightDecay = 0.0)
     {
+        if (param.Length == 0) return;   // absent tensor (e.g. dropped biases) — keeps the step counter honest
         if (!_matrices.TryGetValue(key, out var state))
         {
             state.M = new double[param.Length][];
@@ -76,14 +81,18 @@ public sealed class AdamOptimizer
                 v[c] = _beta2 * v[c] + (1.0 - _beta2) * g[c] * g[c];
                 double mHat = m[c] / bc1;
                 double vHat = v[c] / bc2;
-                p[c] -= learningRate * mHat / (Math.Sqrt(vHat) + _epsilon);
+                p[c] -= learningRate * (mHat / (Math.Sqrt(vHat) + _epsilon) + weightDecay * p[c]);
             }
         }
     }
 
-    /// <summary>One Adam step on a vector parameter (bias, LayerNorm gain/shift).</summary>
-    public void StepVec(string key, double[] param, double[] grad, double learningRate)
+    /// <summary>One Adam step on a vector parameter (bias, LayerNorm gain/shift).
+    /// <paramref name="weightDecay"/> is the same decoupled AdamW term as in
+    /// <see cref="Step"/> (callers pass 0 for norms and biases).</summary>
+    public void StepVec(string key, double[] param, double[] grad, double learningRate,
+        double weightDecay = 0.0)
     {
+        if (param.Length == 0) return;   // absent tensor — keeps the step counter honest
         if (!_vectors.TryGetValue(key, out var state))
         {
             state.M = new double[param.Length];
@@ -101,7 +110,7 @@ public sealed class AdamOptimizer
             state.V[i] = _beta2 * state.V[i] + (1.0 - _beta2) * grad[i] * grad[i];
             double mHat = state.M[i] / bc1;
             double vHat = state.V[i] / bc2;
-            param[i] -= learningRate * mHat / (Math.Sqrt(vHat) + _epsilon);
+            param[i] -= learningRate * (mHat / (Math.Sqrt(vHat) + _epsilon) + weightDecay * param[i]);
         }
     }
 }

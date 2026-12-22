@@ -33,6 +33,7 @@ public static class FactParser
         ["lives"] = "lives-in", ["likes"] = "likes", ["loves"] = "likes",
         ["hates"] = "hates", ["needs"] = "needs", ["wants"] = "needs",
         ["makes"] = "makes", ["uses"] = "uses", ["knows"] = "knows",
+        ["causes"] = "causes", ["cause"] = "causes",
         // Dictionary-style knowledge: "joy means a bright feeling of gladness"
         // becomes (joy, means, bright feeling of gladness) — recallable via
         // "what does joy mean?" instead of degrading into a saying.

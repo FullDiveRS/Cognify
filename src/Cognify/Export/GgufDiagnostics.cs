@@ -231,10 +231,10 @@ public static class GgufDiagnostics
             issues.Add("no general.architecture metadata — llama.cpp cannot pick a graph");
             loadable = false;
         }
-        else if (specValid && arch != "gpt2" && arch != "cognify")
+        else if (specValid && arch != "gpt2" && arch != "llama" && arch != "cognify")
         {
             issues.Add($"architecture '{arch}' — stock llama.cpp has no graph for it");
-            advice.Add("Use a standard architecture (gpt2) for runnable exports; " +
+            advice.Add("Use a standard architecture (gpt2 or llama) for runnable exports; " +
                        "Cognify's LlamaCppGgufExporter does this out of the box.");
             loadable = false;
         }
@@ -242,14 +242,16 @@ public static class GgufDiagnostics
         {
             advice.Add("This is Cognify's archive GGUF (custom 'cognify' architecture with the micro-net and RL Q-table). " +
                        "It is spec-valid and readable by gguf tooling, but llama.cpp has no graph for it — " +
-                       "hand llama.cpp the '*-llamacpp.gguf' (gpt2) file from the bundle instead.");
+                       "hand llama.cpp the '*-llamacpp.gguf' file from the bundle instead.");
             loadable = false; // not RUNNABLE, even though the file is fine
         }
 
-        // gpt2 conformance lint — the runnable export must match what
-        // llama.cpp's gpt2 loader expects, or the load fails later anyway.
+        // Conformance lints — the runnable exports must match what llama.cpp's
+        // architecture loaders expect, or the load fails later anyway.
         if (specValid && arch == "gpt2")
             LintGpt2(tensors, metadata, issues, advice, ref loadable);
+        if (specValid && arch == "llama")
+            LintLlama(tensors, metadata, issues, advice, ref loadable);
 
         string verdict = !specValid
             ? "structurally invalid GGUF — repair or re-export"
@@ -357,6 +359,86 @@ public static class GgufDiagnostics
 
     private static long Value(Dictionary<string, object> metadata, string key) =>
         metadata.TryGetValue(key, out var v) && v is uint u ? u : 0;
+
+    // ---- llama conformance ---------------------------------------------------
+
+    // The llama-family lint: required hyperparameters (RMS epsilon, RoPE base
+    // and rotary dimension, GQA head counts), tokenizer metadata, and tensor
+    // shapes that agree with them.
+    private static void LintLlama(Dictionary<string, (long[] Ne, uint Type, long Offset)> tensors,
+        Dictionary<string, object> metadata, List<string> issues, List<string> advice,
+        ref bool loadable)
+    {
+        foreach (var key in new[]
+        {
+            "llama.context_length", "llama.embedding_length", "llama.block_count",
+            "llama.feed_forward_length", "llama.attention.head_count",
+            "llama.attention.head_count_kv", "llama.attention.layer_norm_rms_epsilon",
+            "llama.rope.freq_base", "llama.rope.dimension_count",
+        })
+            if (!metadata.ContainsKey(key))
+            {
+                issues.Add($"llama model is missing required hyperparameter '{key}'");
+                loadable = false;
+            }
+
+        foreach (var key in new[] { "tokenizer.ggml.tokens", "tokenizer.ggml.merges" })
+            if (!metadata.ContainsKey(key))
+            {
+                issues.Add($"llama model is missing tokenizer metadata '{key}'");
+                loadable = false;
+            }
+
+        if (!tensors.ContainsKey("token_embd.weight"))
+        {
+            issues.Add("llama model has no 'token_embd.weight'");
+            loadable = false;
+        }
+
+        long emb = Value(metadata, "llama.embedding_length");
+        long blocks = Value(metadata, "llama.block_count");
+        long ffn = Value(metadata, "llama.feed_forward_length");
+
+        foreach (var (name, (ne, _, _)) in tensors)
+        {
+            string problem = name switch
+            {
+                "token_embd.weight" when emb > 0 && (ne.Length != 2 || ne[0] != emb) =>
+                    $"token_embd.weight ne=[{string.Join(",", ne)}] but embedding_length={emb}",
+                "output_norm.weight" when ne.Length != 1 || ne[0] != emb =>
+                    $"output_norm.weight ne=[{string.Join(",", ne)}] but embedding_length={emb}",
+                _ => null,
+            };
+            if (problem is null && name.StartsWith("blk.", StringComparison.Ordinal))
+            {
+                var parts = name.Split('.');
+                if (parts.Length >= 3 && long.TryParse(parts[1], out long b))
+                {
+                    if (b < 0 || b >= blocks)
+                        problem = $"tensor '{name}' refers to block {b} but block_count={blocks}";
+                    else if (emb > 0)
+                        problem = parts[^2] switch
+                        {
+                            "attn_norm" or "ffn_norm" when ne.Length != 1 || ne[0] != emb =>
+                                $"{name} ne=[{string.Join(",", ne)}] but embedding_length={emb}",
+                            "attn_q" or "attn_output" or "ffn_gate" or "ffn_up"
+                                when ne.Length == 2 && ne[0] != emb =>
+                                $"{name} ne=[{string.Join(",", ne)}] but embedding_length={emb}",
+                            "ffn_down" when ne.Length == 2 && ffn > 0 && ne[0] != ffn =>
+                                $"{name} ne=[{string.Join(",", ne)}] but feed_forward_length={ffn}",
+                            _ => null,
+                        };
+                }
+            }
+            if (problem is not null)
+            {
+                issues.Add(problem);
+                advice.Add("Tensor shapes must agree with the llama hyperparameters, or llama.cpp " +
+                           "rejects the model at load time. Re-export with LlamaCppGgufExporter.");
+                loadable = false;
+            }
+        }
+    }
 
     // ---- tolerant binary parsing ------------------------------------------
 

@@ -98,6 +98,23 @@ internal sealed class ResponseComposer
         var learned = ctx.Reasoning?.FactsLearned ?? 0;
         var candidates = new List<Candidate>();
 
+        // 0. Trained dialogue ------------------------------------------------
+        // When the utterance matches a trained dialogue exemplar (the corpus's
+        // "how to respond to hello / how are you" pairs), the trained reply
+        // leads deliberation: retrieval beats re-deriving a greeting from
+        // word statistics on a small model, and the reply is exactly what the
+        // corpus said a mind should say here. Everything else still runs — a
+        // stronger generative answer simply wins on style score.
+        if (ctx.Mind is { } mind && mind.Dialogues.Count > 0)
+        {
+            var hit = mind.Dialogues.BestMatch(ctx.EffectiveContent);
+            if (hit is { } match)
+                candidates.Add(new Candidate(
+                    match.Reply, "dialogue", StyleTrained,
+                    prior: 0.6 + 0.25 * match.Score,
+                    confidence: 0.85, match.Reply));
+        }
+
         // 0. Informative ---------------------------------------------------
         // Body selection priority: direct knowledge > just-learned facts >
         // fresh inferences > recalled context. Recall is referenced OBLIQUELY

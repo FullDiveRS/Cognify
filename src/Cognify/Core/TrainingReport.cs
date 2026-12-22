@@ -20,6 +20,14 @@ public sealed record TrainingReport
     /// <summary>New sayings added to the phrase pool (the mind's vocabulary).</summary>
     public int SayingsAdded { get; internal set; }
 
+    /// <summary>Words taught with an explicit meaning (mind.Train(word, meaning)
+    /// or #vocab directives) — vocabulary growth the mind can also EXPLAIN.</summary>
+    public int WordsTaught { get; internal set; }
+
+    /// <summary>Trained dialogue exemplars added to the dialogue book
+    /// (#dialog / #think directives and structured dialogue turns).</summary>
+    public int DialoguesTaught { get; internal set; }
+
     /// <summary>Counting sequences that became / extended the number line.</summary>
     public int SequencesTaught { get; internal set; }
 
@@ -54,6 +62,8 @@ public sealed record TrainingReport
     public override string ToString()
     {
         var s = $"{Lines} line(s): {FactsLearned} fact(s), {SayingsAdded} saying(s), {SequencesTaught} number line(s).";
+        if (WordsTaught > 0) s += $" {WordsTaught} word meaning(s) taught.";
+        if (DialoguesTaught > 0) s += $" {DialoguesTaught} dialogue(s) trained.";
         if (ValidationSplit > 0)
         {
             s += ValidationLines > 0 && !double.IsNaN(ValidationLoss)

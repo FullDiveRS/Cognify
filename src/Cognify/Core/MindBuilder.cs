@@ -337,10 +337,28 @@ public sealed class MindBuilder
     /// Enables the code module (code generation scaffolds + real static
     /// analysis of snippets).
     /// </summary>
+    /// <summary>
+    /// Enables the merged code capability: the code module (generate,
+    /// analyze) AND the coding agent (plan → draft → audit → revise →
+    /// verify) plus its ROUND 23 addon bundle. One flag drives both —
+    /// <see cref="WithCodingAgent"/> is now an alias for this method.
+    /// </summary>
     public MindBuilder WithCode(Action<CodeOptions>? configure = null, bool enabled = true)
     {
         _enabled["code"] = enabled;
+        _enabled["coding_agent"] = enabled;
         configure?.Invoke(_config.Code);
+        return this;
+    }
+
+    /// <summary>
+    /// ROUND 25 — enables the twenty human-like skill modules (empathy,
+    /// theory of mind, mentor, diplomacy, intuition/deliberation, wisdom...).
+    /// Access via <c>mind.Skills.Pack</c>.
+    /// </summary>
+    public MindBuilder WithHumanSkills(bool enabled = true)
+    {
+        _enabled["human_skills"] = enabled;
         return this;
     }
 
@@ -360,9 +378,16 @@ public sealed class MindBuilder
     /// Enables the agentic-coding module: the plan → draft → audit → revise →
     /// verify loop for write/create/build code requests, with the trace in the response.
     /// </summary>
+    /// <summary>
+    /// ROUND 23 alias — merged with <see cref="WithCode"/>: enables the
+    /// same single code capability (module + agent + addons). Kept for
+    /// source compatibility; <see cref="Without"/>("coding_agent") maps
+    /// to Without("code") the same way.
+    /// </summary>
     public MindBuilder WithCodingAgent(Action<CodingAgentOptions>? configure = null, bool enabled = true)
     {
         _enabled["coding_agent"] = enabled;
+        _enabled["code"] = enabled;
         configure?.Invoke(_config.CodingAgent);
         return this;
     }
@@ -457,6 +482,12 @@ public sealed class MindBuilder
                 throw new MindConfigurationException(
                     $"Unknown capability '{raw}'. Known: {string.Join(", ", KnownCapabilities)}");
             _enabled[key] = false;
+            // ROUND 23: the code capability is merged — either name clears both.
+            if (key is "code" or "coding_agent")
+            {
+                _enabled["code"] = false;
+                _enabled["coding_agent"] = false;
+            }
         }
         return this;
     }
@@ -513,6 +544,160 @@ public sealed class MindBuilder
     // ------------------------------------------------------------------
 
     /// <summary>Builds the mind. Throws <see cref="MindConfigurationException"/> on invalid config.</summary>
+    private readonly List<Cognify.Fleet.MicroModule> _fleetModules = new();
+
+    // ---- ROUND 22: the fleet (50 micro-modules) ---------------------
+
+    /// <summary>ROUND 22 fleet — rhymes for common words.</summary>
+    public MindBuilder WithRhymeBook() { _fleetModules.Add(new Cognify.Fleet.FleetRhymeModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — antonyms for common words.</summary>
+    public MindBuilder WithOpposites() { _fleetModules.Add(new Cognify.Fleet.FleetOppositeModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — synonym suggestions.</summary>
+    public MindBuilder WithSynonyms() { _fleetModules.Add(new Cognify.Fleet.FleetSynonymModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — a tiny EN table (ES/FR/DE/IT).</summary>
+    public MindBuilder WithTranslator() { _fleetModules.Add(new Cognify.Fleet.FleetTranslateModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — what acronyms stand for.</summary>
+    public MindBuilder WithAcronymMeanings() { _fleetModules.Add(new Cognify.Fleet.FleetAcronymMeaningModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — world capitals.</summary>
+    public MindBuilder WithCapitalCities() { _fleetModules.Add(new Cognify.Fleet.FleetCapitalCityModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — currencies by country.</summary>
+    public MindBuilder WithCurrencyBook() { _fleetModules.Add(new Cognify.Fleet.FleetCurrencyModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — spoken languages by country.</summary>
+    public MindBuilder WithLanguageBook() { _fleetModules.Add(new Cognify.Fleet.FleetLanguageModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — emoji for common nouns.</summary>
+    public MindBuilder WithEmojiBook() { _fleetModules.Add(new Cognify.Fleet.FleetEmojiModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — zodiac signs from birthdays.</summary>
+    public MindBuilder WithZodiac() { _fleetModules.Add(new Cognify.Fleet.FleetZodiacModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — birthstones by month.</summary>
+    public MindBuilder WithBirthstones() { _fleetModules.Add(new Cognify.Fleet.FleetBirthstoneModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — what mixed colors make.</summary>
+    public MindBuilder WithColorMixing() { _fleetModules.Add(new Cognify.Fleet.FleetColorMixModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — ready metaphors.</summary>
+    public MindBuilder WithMetaphors() { _fleetModules.Add(new Cognify.Fleet.FleetMetaphorModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — ready similes.</summary>
+    public MindBuilder WithSimiles() { _fleetModules.Add(new Cognify.Fleet.FleetSimileModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — morse encoding A-Z, 0-9.</summary>
+    public MindBuilder WithMorse() { _fleetModules.Add(new Cognify.Fleet.FleetMorseModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — spell a word letter by letter.</summary>
+    public MindBuilder WithSpellingBee() { _fleetModules.Add(new Cognify.Fleet.FleetSpellingModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — leetspeak transforms.</summary>
+    public MindBuilder WithLeetspeak() { _fleetModules.Add(new Cognify.Fleet.FleetLeetModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — pig latin transforms.</summary>
+    public MindBuilder WithPigLatin() { _fleetModules.Add(new Cognify.Fleet.FleetPigLatinModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — say a word backwards.</summary>
+    public MindBuilder WithBackwardsSpeaker() { _fleetModules.Add(new Cognify.Fleet.FleetBackwardsModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — build an acronym from a phrase.</summary>
+    public MindBuilder WithAcronymMaker() { _fleetModules.Add(new Cognify.Fleet.FleetAcronymizeModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — count letters in a word.</summary>
+    public MindBuilder WithLetterCounter() { _fleetModules.Add(new Cognify.Fleet.FleetLetterCountModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — count words in a sentence.</summary>
+    public MindBuilder WithWordCounter() { _fleetModules.Add(new Cognify.Fleet.FleetWordCountModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — palindrome checks.</summary>
+    public MindBuilder WithPalindromeCheck() { _fleetModules.Add(new Cognify.Fleet.FleetPalindromeModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — plural forms with rules.</summary>
+    public MindBuilder WithPluralizer() { _fleetModules.Add(new Cognify.Fleet.FleetPluralizeModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — SHOUT a phrase.</summary>
+    public MindBuilder WithShouter() { _fleetModules.Add(new Cognify.Fleet.FleetShoutModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — whisper a phrase.</summary>
+    public MindBuilder WithWhisperer() { _fleetModules.Add(new Cognify.Fleet.FleetWhisperModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — reading-time estimates.</summary>
+    public MindBuilder WithReadingTime() { _fleetModules.Add(new Cognify.Fleet.FleetReadingTimeModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — roman numerals both ways.</summary>
+    public MindBuilder WithRomanNumerals() { _fleetModules.Add(new Cognify.Fleet.FleetRomanModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — binary both ways.</summary>
+    public MindBuilder WithBinary() { _fleetModules.Add(new Cognify.Fleet.FleetBinaryModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — primality + factors.</summary>
+    public MindBuilder WithPrimeCheck() { _fleetModules.Add(new Cognify.Fleet.FleetPrimeModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — gcd and lcm.</summary>
+    public MindBuilder WithGcdLcm() { _fleetModules.Add(new Cognify.Fleet.FleetGcdLcmModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — 'what percent of A is B'.</summary>
+    public MindBuilder WithPercentOf() { _fleetModules.Add(new Cognify.Fleet.FleetPercentModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — tip + total.</summary>
+    public MindBuilder WithTipCalc() { _fleetModules.Add(new Cognify.Fleet.FleetTipModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — split a bill N ways.</summary>
+    public MindBuilder WithSplitBill() { _fleetModules.Add(new Cognify.Fleet.FleetSplitModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — age from a birth year.</summary>
+    public MindBuilder WithAgeFromYear() { _fleetModules.Add(new Cognify.Fleet.FleetAgeModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — weekday of a date.</summary>
+    public MindBuilder WithWeekdayOf() { _fleetModules.Add(new Cognify.Fleet.FleetWeekdayModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — days between two dates.</summary>
+    public MindBuilder WithDaysBetween() { _fleetModules.Add(new Cognify.Fleet.FleetDaysBetweenModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — today's date.</summary>
+    public MindBuilder WithDateToday() { _fleetModules.Add(new Cognify.Fleet.FleetTodayModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — note to self + recall.</summary>
+    public MindBuilder WithNoteKeeper() { _fleetModules.Add(new Cognify.Fleet.FleetNotesModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — a personal list.</summary>
+    public MindBuilder WithListBook() { _fleetModules.Add(new Cognify.Fleet.FleetListModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — store + recall pronouns.</summary>
+    public MindBuilder WithPronounBook() { _fleetModules.Add(new Cognify.Fleet.FleetPronounModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — riddles with revealable answers.</summary>
+    public MindBuilder WithRiddleBook() { _fleetModules.Add(new Cognify.Fleet.FleetRiddleModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — higher/lower guessing game.</summary>
+    public MindBuilder WithNumberGuess() { _fleetModules.Add(new Cognify.Fleet.FleetNumberGuessModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — nicknames for names.</summary>
+    public MindBuilder WithNicknameForge() { _fleetModules.Add(new Cognify.Fleet.FleetNicknameModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — a rotation of clean jokes.</summary>
+    public MindBuilder WithJokeBook() { _fleetModules.Add(new Cognify.Fleet.FleetJokeModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — puns by topic.</summary>
+    public MindBuilder WithPunBook() { _fleetModules.Add(new Cognify.Fleet.FleetPunModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — the 8 ball's verdicts.</summary>
+    public MindBuilder WithMagic8ball() { _fleetModules.Add(new Cognify.Fleet.FleetMagic8Module()); return this; }
+
+    /// <summary>ROUND 22 fleet — deterministic dice rolls.</summary>
+    public MindBuilder WithDiceRoller() { _fleetModules.Add(new Cognify.Fleet.FleetDiceModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — deterministic coin flips.</summary>
+    public MindBuilder WithCoinFlipper() { _fleetModules.Add(new Cognify.Fleet.FleetCoinModule()); return this; }
+
+    /// <summary>ROUND 22 fleet — play a hand.</summary>
+    public MindBuilder WithRockPaperScissors() { _fleetModules.Add(new Cognify.Fleet.FleetRpsModule()); return this; }
+
     public Mind Build()
     {
         _config.Name = _name;
@@ -534,6 +719,9 @@ public sealed class MindBuilder
             modules.Add(new Cognify.Learning.SelfImprovementModule());
         }
 
+        if (_enabled.GetValueOrDefault("human_skills"))
+            modules.Add(new Cognify.Skills.HumanSkillsModule());
+
         // Capability extensions (perception + action).
         if (_enabled.GetValueOrDefault("vision"))
             modules.Add(new Cognify.Perception.VisionModule(_config.Vision,
@@ -551,7 +739,8 @@ public sealed class MindBuilder
             modules.Add(new Cognify.Code.CodeModule(_config.Code));
         if (_enabled.GetValueOrDefault("generation"))
             modules.Add(new Cognify.Generation.MediaGenerationModule(_config.Generation));
-        if (_enabled.GetValueOrDefault("coding_agent"))
+        // ROUND 23: the merged code capability — one flag, both modules.
+        if (_enabled.GetValueOrDefault("coding_agent") || _enabled.GetValueOrDefault("code"))
             modules.Add(new Cognify.CodingAgent.CodingAgentModule());
         if (_enabled.GetValueOrDefault("data_analytics"))
             modules.Add(new Cognify.DataAnalytics.DataAnalyticsModule());
@@ -597,6 +786,7 @@ public sealed class MindBuilder
             mind.Store.Save(MindSnapshot.Capture(mind));
         }
 
+                mind.Fleet.AddRange(_fleetModules); // ROUND 22: attach the fleet
         return mind;
     }
 
@@ -635,7 +825,7 @@ public sealed class MindBuilder
                 "vision" or "audio" or "embeddings" or "multilingual" or
                 "tools" or "code" or "generation" or
                 "coding_agent" or "data_analytics" or "music" or
-                "security" or "translation" => true,
+                "security" or "translation" or "human_skills" => true,
                 _ => throw new MindConfigurationException($"Unknown capability '{key}'.")
             };
         }

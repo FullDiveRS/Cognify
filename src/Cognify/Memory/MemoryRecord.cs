@@ -64,6 +64,9 @@ public sealed class MemoryRecord
     /// <summary>Emotion felt when the memory formed (flashbulb memories keep vivid).</summary>
     public Emotions.EmotionType? EmotionType { get; }
 
+    /// <summary>FEATURE 56 — episodic tags (names, places, weekday).</summary>
+    public IReadOnlyList<string> Tags { get; internal set; } = Array.Empty<string>();
+
     /// <summary>Intensity of the attached emotion (0..1).</summary>
     public double EmotionIntensity { get; }
 
