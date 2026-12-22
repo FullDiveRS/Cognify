@@ -3,11 +3,40 @@ using System.Text.Json;
 
 namespace Cognify.Learning;
 
+/// <summary>Normalization sub-layer kind. <see cref="LayerNorm"/> is the classic
+/// GPT-2 choice (mean-centering, gain + bias); <see cref="RmsNorm"/> is the
+/// Llama-family choice (no mean centering, gain only — fewer parameters, one
+/// less reduction, same stability at tiny sizes).</summary>
+public enum NormKind { LayerNorm, RmsNorm }
+
+/// <summary>Positional-information kind. <see cref="Learned"/> adds a trainable
+/// position-embedding table (GPT-2 — positions are baked into the weights, the
+/// table IS the context limit); <see cref="Rope"/> rotates every attention
+/// head's Q/K pairs by a position-dependent angle (Llama-family — no position
+/// parameters at all, and relative offsets extrapolate past the trained window
+/// instead of needing the interpolation the learned table once required).</summary>
+public enum PositionKind { Learned, Rope }
+
+/// <summary>Feed-forward sub-layer kind. <see cref="Gelu"/> is the classic GPT-2
+/// MLP (one hidden projection, tanh-GELU); <see cref="SwiGlu"/> is the gated
+/// Llama-family MLP (silu(gate(x)) ⊙ up(x)) — consistently better loss per
+/// parameter, at the cost of a third projection matrix.</summary>
+public enum FfnKind { Gelu, SwiGlu }
+
 /// <summary>
 /// Architecture + training knobs for <see cref="TransformerLM"/>. Defaults
 /// describe a deliberately tiny GPT-style model (a few thousand parameters)
 /// that trains on a CPU inside a cognitive cycle — deep enough to show real
 /// attention behavior, small enough to never get in the user's way.
+///
+/// The four <c>Norm/Position/Ffn/KvHeads</c> + <c>Biases</c> knobs re-shape the
+/// block from the 2019 GPT-2 recipe into the modern Llama-family recipe
+/// (RMSNorm + RoPE + SwiGLU + grouped-query attention, no biases) WITHOUT a
+/// separate model class: the same hand-written forward/backward, the same
+/// training loop (dialogue-arc boundaries, validation early stopping), the
+/// same inference surface — only the math of each sub-layer changes, selected
+/// per config. <see cref="WeightDecay"/> turns Adam into AdamW (decoupled,
+/// applied to weight matrices only — never norms, biases or embeddings).
 /// </summary>
 public sealed record TransformerConfig
 {
@@ -70,6 +99,41 @@ public sealed record TransformerConfig
 
     /// <summary>Gradient clipping (global L2 norm) — keeps tiny-model training stable.</summary>
     public double GradClip { get; init; } = 1.0;
+
+    /// <summary>Normalization sub-layer (LayerNorm classic / RMSNorm llama-style).</summary>
+    public NormKind Norm { get; init; } = NormKind.LayerNorm;
+
+    /// <summary>Positional information (learned table classic / RoPE llama-style).</summary>
+    public PositionKind Position { get; init; } = PositionKind.Learned;
+
+    /// <summary>Feed-forward sub-layer (GELU MLP classic / SwiGLU llama-style).</summary>
+    public FfnKind Ffn { get; init; } = FfnKind.Gelu;
+
+    /// <summary>
+    /// Key/value attention heads for grouped-query attention (0 = all heads,
+    /// the classic multi-head layout). A value between 1 and Heads shares each
+    /// key/value head across <c>Heads / KvHeads</c> query heads — fewer KV
+    /// projection parameters and a smaller served KV cache for the same model
+    /// quality. Must divide <see cref="Heads"/> evenly when non-zero.
+    /// </summary>
+    public int KvHeads { get; init; } = 0;
+
+    /// <summary>Projection biases everywhere (GPT-2 carries them; the Llama
+    /// family drops every bias in the model). false allocates none, trains
+    /// none and exports none.</summary>
+    public bool Biases { get; init; } = true;
+
+    /// <summary>AdamW decoupled weight decay, applied to weight MATRICES only
+    /// (never norms, biases or embeddings — the standard Llama-family recipe).
+    /// 0 keeps plain Adam.</summary>
+    public double WeightDecay { get; init; } = 0.0;
+
+    /// <summary>RoPE frequency base (the maximal wavelength; 10000 is the
+    /// llama.cpp / Llama default and right for small models).</summary>
+    public double RopeFreqBase { get; init; } = 10000.0;
+
+    /// <summary>Effective key/value head count (KvHeads when set, else Heads).</summary>
+    public int EffectiveKvHeads => KvHeads > 0 ? KvHeads : Heads;
 }
 
 /// <summary>Everything one <see cref="TransformerLM.Train"/> pass produced.</summary>
@@ -218,21 +282,30 @@ public sealed class TransformerLM
 
     private sealed class BlockParams
     {
-        /// <summary>Attention sub-layer's pre-norm LayerNorm affine parameters (gain and bias, both length Dim).</summary>
+        /// <summary>Attention sub-layer's pre-norm affine parameters (gain, and bias when the norm kind carries one).</summary>
         public double[] Ln1G = [], Ln1B = [];
-        /// <summary>Query / key / value / output projection weights, each [Dim][Dim].</summary>
+        /// <summary>Query / output projection weights, each [Dim][Dim]; key / value projections [KvDim][Dim] (GQA shares heads).</summary>
         public double[][] Wq = [], Wk = [], Wv = [], Wo = [];
-        /// <summary>Biases of the query / key / value / output projections (length Dim each).</summary>
+        /// <summary>Biases of the query / key / value / output projections (length Dim / KvDim each; empty when the config drops biases).</summary>
         public double[] Bq = [], Bk = [], Bv = [], Bo = [];
-        /// <summary>Feed-forward sub-layer's pre-norm LayerNorm affine parameters (gain and bias, length Dim).</summary>
+        /// <summary>Feed-forward sub-layer's pre-norm affine parameters.</summary>
         public double[] Ln2G = [], Ln2B = [];
-        /// <summary>FFN up- and down-projection weights — [FfnDim][Dim] and [Dim][FfnDim].</summary>
-        public double[][] F1 = [], F2 = [];
-        /// <summary>Biases of the two FFN projections (lengths FfnDim and Dim).</summary>
-        public double[] Bf1 = [], Bf2 = [];
+        /// <summary>FFN projections — Gelu: F1 up [F][Dim], F2 down [Dim][F]; SwiGlu: F1 gate [F][Dim], F3 up [F][Dim], F2 down [Dim][F].</summary>
+        public double[][] F1 = [], F2 = [], F3 = [];
+        /// <summary>Biases of the FFN projections (F1/F3 hidden-side, F2 output-side; empty when the config drops biases).</summary>
+        public double[] Bf1 = [], Bf2 = [], Bf3 = [];
     }
 
-    private double[] _lnFG = [], _lnFB = [];   // final LayerNorm
+    private double[] _lnFG = [], _lnFB = [];   // final norm
+    /// <summary>RoPE tables — [ContextLen][HeadDim/2] cosines and sines (null when positions are learned).</summary>
+    private double[][]? _ropeCos, _ropeSin;
+
+    // Arch shorthands -----------------------------------------------------
+    private bool UsesRms => _cfg.Norm == NormKind.RmsNorm;
+    private bool UsesRope => _cfg.Position == PositionKind.Rope;
+    private bool UsesSwiGlu => _cfg.Ffn == FfnKind.SwiGlu;
+    private bool NoBias => !_cfg.Biases;
+    private int KvDim => _cfg.EffectiveKvHeads * (_cfg.Dim / _cfg.Heads);
 
     // Rolling training corpus. Items are either plain sentences (encoded at
     // stream-build time like always) or dialogue blocks — pre-encoded token
@@ -245,6 +318,13 @@ public sealed class TransformerLM
     private int _epochsTrained;
     private double _lastLoss;
 
+    // Word ids added since the last deep training run — the "focus" set.
+    // A tiny corpus teaches a word ONCE; without focus copies the windows
+    // containing it are a rounding error of the epoch's sample and the word
+    // never learns its context. TrainLocked over-weights these windows and
+    // clears the set afterwards.
+    private readonly HashSet<int> _recentWordIds = [];
+
     /// <summary>Creates an untrained model with the given configuration.</summary>
     public TransformerLM(TransformerConfig? config = null)
     {
@@ -253,6 +333,10 @@ public sealed class TransformerLM
             throw new ArgumentException("TransformerConfig dimensions must be positive (ContextLen > 2).");
         if (_cfg.Dim % _cfg.Heads != 0)
             throw new ArgumentException($"Dim ({_cfg.Dim}) must be divisible by Heads ({_cfg.Heads}).");
+        int kvh = _cfg.EffectiveKvHeads;
+        if (kvh < 1 || kvh > _cfg.Heads || _cfg.Heads % kvh != 0)
+            throw new ArgumentException(
+                $"KvHeads ({_cfg.KvHeads}) must divide Heads ({_cfg.Heads}) evenly (1..Heads).");
         if (_cfg.Loop < 1 || _cfg.Loop > 8)
             throw new ArgumentException($"Loop ({_cfg.Loop}) must be between 1 and 8 (1 = classic architecture).");
         if (_cfg.Tokenizer == ModelTokenizer.ByteLevel) InitByteVocab();
@@ -297,30 +381,57 @@ public sealed class TransformerLM
     private void Allocate()
     {
         int d = _cfg.Dim, t = _cfg.ContextLen, f = d * _cfg.FfnMult;
+        int kvDim = KvDim;
+        bool normBias = !UsesRms && !NoBias;   // RMSNorm never carries a bias
         _wte = Empty(_vocab.Count, d);
-        _wpe = Empty(t, d);
+        _wpe = UsesRope ? [] : Empty(t, d);
+        if (UsesRope) BuildRopeTables();
         _blocks = new BlockParams[_cfg.Layers];
         for (int l = 0; l < _cfg.Layers; l++)
         {
-            var b = new BlockParams
+            _blocks[l] = new BlockParams
             {
-                Ln1G = Ones(d), Ln1B = Zeros(d),
-                Wq = Empty(d, d), Bq = Zeros(d),
-                Wk = Empty(d, d), Bk = Zeros(d),
-                Wv = Empty(d, d), Bv = Zeros(d),
-                Wo = Empty(d, d), Bo = Zeros(d),
-                Ln2G = Ones(d), Ln2B = Zeros(d),
-                F1 = Empty(f, d), Bf1 = Zeros(f),
-                F2 = Empty(d, f), Bf2 = Zeros(d),
+                Ln1G = Ones(d), Ln1B = normBias ? Zeros(d) : [],
+                Wq = Empty(d, d), Bq = NoBias ? [] : Zeros(d),
+                Wk = Empty(kvDim, d), Bk = NoBias ? [] : Zeros(kvDim),
+                Wv = Empty(kvDim, d), Bv = NoBias ? [] : Zeros(kvDim),
+                Wo = Empty(d, d), Bo = NoBias ? [] : Zeros(d),
+                Ln2G = Ones(d), Ln2B = normBias ? Zeros(d) : [],
+                F1 = Empty(f, d), Bf1 = NoBias ? [] : Zeros(f),
+                F2 = Empty(d, f), Bf2 = NoBias ? [] : Zeros(d),
+                F3 = UsesSwiGlu ? Empty(f, d) : [],
+                Bf3 = UsesSwiGlu && !NoBias ? Zeros(f) : [],
             };
-            _blocks[l] = b;
         }
         _lnFG = Ones(d);
-        _lnFB = Zeros(d);
+        _lnFB = normBias ? Zeros(d) : [];
         InitGaussianAll(std: 0.02);
     }
 
-    // GPT-style init: N(0, 0.02) on learned matrices, ones/zeros on LayerNorm.
+    // RoPE pair tables: position p rotates head-dim pair i by angle
+    // p * freqBase^(-2i/headDim) — the llama.cpp / Llama convention (NeoX
+    // half-split: pair (c, c+dh/2) rotates as one unit).
+    private void BuildRopeTables()
+    {
+        int t = _cfg.ContextLen, dh = _cfg.Dim / _cfg.Heads, half = dh / 2;
+        _ropeCos = new double[t][];
+        _ropeSin = new double[t][];
+        for (int p = 0; p < t; p++)
+        {
+            var cos = new double[half];
+            var sin = new double[half];
+            for (int i = 0; i < half; i++)
+            {
+                double angle = p * Math.Pow(_cfg.RopeFreqBase, -2.0 * i / dh);
+                cos[i] = Math.Cos(angle);
+                sin[i] = Math.Sin(angle);
+            }
+            _ropeCos[p] = cos;
+            _ropeSin[p] = sin;
+        }
+    }
+
+    // GPT-style init: N(0, 0.02) on learned matrices, ones/zeros on norms.
     private void InitGaussianAll(double std)
     {
         Fill(_wte, std);
@@ -328,7 +439,7 @@ public sealed class TransformerLM
         foreach (var b in _blocks)
         {
             Fill(b.Wq, std); Fill(b.Wk, std); Fill(b.Wv, std); Fill(b.Wo, std);
-            Fill(b.F1, std); Fill(b.F2, std);
+            Fill(b.F1, std); Fill(b.F2, std); Fill(b.F3, std);
         }
     }
 
@@ -384,23 +495,25 @@ public sealed class TransformerLM
     /// <summary>Mean cross-entropy of the most recent training pass (nats/token).</summary>
     public double LastLoss { get { lock (_gate) return _lastLoss; } }
 
-    /// <summary>Total trainable parameters (embeddings + blocks + head).</summary>
+    /// <summary>Total trainable parameters (embeddings + blocks + head) —
+    /// counted from the live tensors, so dropped biases, the absent RoPE
+    /// position table and GQA-shaped K/V projections all report exactly.</summary>
     public int ParameterCount
     {
         get
         {
             lock (_gate)
             {
-                int total = _wte.Length * _cfg.Dim + _wpe.Length * _cfg.Dim;
+                int Mat(double[][] m) { int s = 0; foreach (var r in m) s += r.Length; return s; }
+                int total = Mat(_wte) + Mat(_wpe) + _lnFG.Length + _lnFB.Length;
                 foreach (var b in _blocks)
                 {
-                    total += b.Ln1G.Length * 2 + b.Ln2G.Length * 2;
-                    total += b.Wq.Length * _cfg.Dim * 4;   // wq, wk, wv, wo
-                    total += b.Bq.Length * 4;              // bq, bk, bv, bo
-                    total += b.F1.Length * _cfg.FfnMult * _cfg.Dim + b.F2.Length * _cfg.Dim;
-                    total += b.Bf1.Length + b.Bf2.Length;
+                    total += b.Ln1G.Length + b.Ln1B.Length + b.Ln2G.Length + b.Ln2B.Length;
+                    total += Mat(b.Wq) + Mat(b.Wk) + Mat(b.Wv) + Mat(b.Wo);
+                    total += b.Bq.Length + b.Bk.Length + b.Bv.Length + b.Bo.Length;
+                    total += Mat(b.F1) + Mat(b.F2) + Mat(b.F3);
+                    total += b.Bf1.Length + b.Bf2.Length + b.Bf3.Length;
                 }
-                total += _lnFG.Length * 2;
                 return total;
             }
         }
@@ -468,7 +581,12 @@ public sealed class TransformerLM
     /// the thought with <c>&lt;/think&gt;</c> before speaking the answer.
     /// A null <paramref name="thought"/> trains the direct-answer arc the
     /// <c>enable_thinking=false</c> cue needs (cue <c>assistant</c>, no think
-    /// markers). Word mode only — byte-mode pieces cannot carry the markers.
+    /// markers). An EMPTY (but non-null) <paramref name="thought"/> trains
+    /// the INSTANT-CLOSE arc — markers present, no thought words — which
+    /// teaches the model the other half of the thinking DECISION: an easy
+    /// turn opens <c>&lt;think&gt;</c> (the template forces it) and closes it
+    /// IMMEDIATELY instead of padding the block with pool phrases. Word mode
+    /// only — byte-mode pieces cannot carry the markers.
     /// </summary>
     public void ObserveDialogue(string user, string? thought, string answer,
         string? effort = null)
@@ -478,11 +596,13 @@ public sealed class TransformerLM
                 "ObserveDialogue requires the word tokenizer (the think markers are word-mode specials).");
         if (string.IsNullOrWhiteSpace(user) || string.IsNullOrWhiteSpace(answer))
             throw new ArgumentException("user and answer turns must be non-empty.");
+        bool instantClose = thought is not null && !HasContent(thought);
         lock (_gate)
         {
             var fragment = new List<int>();
             void Add(string text)
             {
+                if (text.Length == 0) return;
                 foreach (var w in Tokenize(text)) EnsureWord(w);
                 fragment.AddRange(EncodeText(text));
             }
@@ -494,7 +614,7 @@ public sealed class TransformerLM
             Add("user " + user);
             fragment.Add(EosId);
             if (!string.IsNullOrWhiteSpace(effort)) { Add("effort " + effort); fragment.Add(EosId); }
-            if (string.IsNullOrWhiteSpace(thought))
+            if (thought is null)
             {
                 Add("assistant");
             }
@@ -502,7 +622,7 @@ public sealed class TransformerLM
             {
                 Add("assistant thought");
                 fragment.Add(ThinkTokenId);
-                Add(thought);
+                Add(thought ?? "");
                 fragment.Add(ThinkEndTokenId);
             }
             Add(answer);
@@ -521,7 +641,15 @@ public sealed class TransformerLM
     /// <summary>Maximum sentences kept in the rolling training buffer.</summary>
     public const int MaxBufferedSentences = 1000;
 
-    private void EnsureWord(string word)
+    /// <summary>
+    /// Grows the vocabulary by one word when it is not already known (word
+    /// tokenizer only; the byte vocabulary is fixed): a fresh row in the
+    /// token-embedding table, Adam moments reset for the new shape. This is
+    /// how <c>mind.Train(word, meaning)</c> teaches a brand-new word to BOTH
+    /// language models — the n-gram learns it through its observation line,
+    /// the transformer through this table growth plus its training lines.
+    /// </summary>
+    public void EnsureWord(string word)
     {
         if (_cfg.Tokenizer == ModelTokenizer.ByteLevel) return; // fixed byte vocabulary
         if (_index.ContainsKey(word)) return;
@@ -535,6 +663,69 @@ public sealed class TransformerLM
         for (int c = 0; c < _cfg.Dim; c++) row[c] = Gaussian(0.02);
         _wte = [.. _wte, row];
         _adam.Reset();
+        _recentWordIds.Add(id);   // newly known words get focus copies
+    }
+
+    /// <summary>
+    /// HOT-START for a freshly taught word: replaces the random row
+    /// <see cref="EnsureWord"/> left with the (rescaled) mean of the seed
+    /// words' rows — its synonym, or the words of its meaning phrase. The
+    /// word now sits in embedding space NEXT TO what it means before any
+    /// training runs, which is the single biggest fast-learning lever a
+    /// tiny model has: even one training line then pulls the right
+    /// neighbors, because the geometry is already pointing the right way.
+    /// (The mean of n independent 0.02-std rows has std 0.02/√n; the result
+    /// is rescaled by √n so the seeded row keeps the trained distribution's
+    /// spread.) Words with no known seeds keep their random row.
+    /// </summary>
+    public void SeedWordEmbedding(string word, IReadOnlyList<string> seeds)
+    {
+        if (_cfg.Tokenizer == ModelTokenizer.ByteLevel) return;
+        if (seeds is null || seeds.Count == 0) return;
+        lock (_gate)
+        {
+            if (!_index.TryGetValue(word, out int id)) return;
+            double[] acc = null!;
+            int n = 0;
+            foreach (var s in seeds)
+            {
+                if (!_index.TryGetValue(s, out int sid) || sid == id) continue;
+                acc ??= new double[_cfg.Dim];
+                for (int c = 0; c < _cfg.Dim; c++) acc[c] += _wte[sid][c];
+                n++;
+            }
+            if (n == 0) return;
+            double scale = Math.Sqrt(n);
+            for (int c = 0; c < _cfg.Dim; c++)
+                _wte[id][c] = acc[c] / n * scale;
+            _recentWordIds.Add(id);
+        }
+    }
+
+    /// <summary>
+    /// Euclidean distance between two known words' embedding rows — the
+    /// diagnostic behind hot-start seeding (a taught word should sit close
+    /// to its synonym/meaning words BEFORE any training). Throws for
+    /// unknown words; byte-level models have one row per byte, so the
+    /// word-level table is required.
+    /// </summary>
+    public double EmbeddingDistance(string a, string b)
+    {
+        if (_cfg.Tokenizer == ModelTokenizer.ByteLevel)
+            throw new NotSupportedException("Embedding distances need the word-level vocabulary.");
+        lock (_gate)
+        {
+            int ia = _index.GetValueOrDefault(a, -1), ib = _index.GetValueOrDefault(b, -1);
+            if (ia < 0 || ib < 0)
+                throw new KeyNotFoundException($"unknown word: {(ia < 0 ? a : b)}");
+            double sum = 0;
+            for (int c = 0; c < _cfg.Dim; c++)
+            {
+                var d = _wte[ia][c] - _wte[ib][c];
+                sum += d * d;
+            }
+            return Math.Sqrt(sum);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -680,6 +871,20 @@ public sealed class TransformerLM
         {
             int start = stream.Count;
             AppendItem(item, stream);
+            // Data augmentation: augmented variants of PLAIN sentences join
+            // the stream after the clean copy (dialogue fragments are never
+            // augmented — their token layout is deployment-exact).
+            if (item.Fragment is null && options.AugmentationCopies > 0)
+            {
+                for (int copy = 0; copy < options.AugmentationCopies; copy++)
+                {
+                    var variant = CorpusAugmenter.Variant(
+                        item.Sentence!, copy, options.Synonyms, _cfg.Seed);
+                    if (variant is null) continue;
+                    stream.AddRange(EncodeText(variant));
+                    stream.Add(EosId);
+                }
+            }
             if (item.Fragment is null) continue;
             foreach (var rel in ComputeArcBoundaries(item.Fragment))
             {
@@ -703,7 +908,15 @@ public sealed class TransformerLM
                 var y = new int[_cfg.ContextLen];
                 for (int j = 0; j + 1 < k; j++) y[j] = x[j + 1];
                 y[k - 1] = rel + 1 < item.Fragment.Length ? item.Fragment[rel + 1] : EosId;
-                for (int copy = 0; copy < Math.Max(1, options.BoundaryWindowCopies); copy++)
+                // Per-transition weight: think-close (</think> → answer) and
+                // answer-close (→ <eos>) get EXTRA copies — these are the two
+                // decisions the rambling failure mode gets wrong (thought-pool
+                // words in the answer position; never stopping after the
+                // answer). Think-open and direct-cue boundaries keep the base.
+                int boundaryCopies = Math.Max(1, options.BoundaryWindowCopies)
+                    + (item.Fragment[rel] == ThinkEndTokenId ? options.ThinkCloseCopies : 0)
+                    + (y[k - 1] == EosId ? options.AnswerCloseCopies : 0);
+                for (int copy = 0; copy < boundaryCopies; copy++)
                 { boundaryX.Add(x); boundaryY.Add(y); boundaryK.Add(k); }
 
                 // Mid-conversation window: the same boundary with the stream's
@@ -719,7 +932,10 @@ public sealed class TransformerLM
                     var hy = new int[_cfg.ContextLen];
                     for (int j = 0; j + 1 < hk; j++) hy[j] = hx[j + 1];
                     hy[hk - 1] = stream[b + 1];
-                    for (int copy = 0; copy < Math.Max(1, options.BoundaryWindowCopies); copy++)
+                    int midCopies = Math.Max(1, options.BoundaryWindowCopies)
+                        + (item.Fragment[rel] == ThinkEndTokenId ? options.ThinkCloseCopies : 0)
+                        + (hy[hk - 1] == EosId ? options.AnswerCloseCopies : 0);
+                    for (int copy = 0; copy < midCopies; copy++)
                     { boundaryX.Add(hx); boundaryY.Add(hy); boundaryK.Add(hk); }
                 }
             }
@@ -739,6 +955,11 @@ public sealed class TransformerLM
 
         int planned = Math.Max(1, options.Epochs);
         double lr = options.LearningRate ?? _cfg.LearningRate;
+        // LR schedule: cosine to CosineMinFraction (with linear warmup) or the
+        // classic multiplicative decay. The per-epoch rate is computed at the
+        // top of each iteration.
+        bool cosine = options.CosineMinFraction < 1.0 && planned > 1;
+        int warm = Math.Max(0, Math.Min(options.WarmupEpochs, planned - 1));
         var perEpoch = new List<double>();
         var valEpoch = new List<double>();
         var rates = new List<double>();
@@ -794,12 +1015,59 @@ public sealed class TransformerLM
         windowsX.AddRange(boundaryX);
         windowsY.AddRange(boundaryY);
         windowsK.AddRange(boundaryK);
+
+        // Focus copies for RECENTLY-TAUGHT words: every window whose input
+        // contains one joins the set again N extra times. A tiny corpus
+        // teaches a word once — this is what turns that one teaching into
+        // real gradient signal on the word's embedding (which hot-start
+        // seeding placed next to its semantic neighbors).
+        if (options.FocusNewWordCopies > 0 && _recentWordIds.Count > 0)
+        {
+            var focusX = new List<int[]>();
+            var focusY = new List<int[]>();
+            var focusK = new List<int>();
+            for (int w = 0; w < windowsX.Count; w++)
+            {
+                bool hasRecent = false;
+                var xw = windowsX[w];
+                for (int j = 0; j < xw.Length && !hasRecent; j++)
+                    hasRecent = _recentWordIds.Contains(xw[j]);
+                if (!hasRecent) continue;
+                for (int copy = 0; copy < options.FocusNewWordCopies; copy++)
+                { focusX.Add(xw); focusY.Add(windowsY[w]); focusK.Add(windowsK[w]); }
+            }
+            windowsX.AddRange(focusX);
+            windowsY.AddRange(focusY);
+            windowsK.AddRange(focusK);
+        }
+
         epochWindowCount = windowsX.Count;
         var order = Enumerable.Range(0, epochWindowCount).ToArray();
         double initialLoss = double.NaN, finalLoss = double.NaN;
 
         for (int e = 0; e < planned; e++)
         {
+            // This epoch's rate: warmup ramp, then cosine decay to the floor
+            // fraction — or the untouched base rate when a multiplicative
+            // Decay schedule drives the run instead.
+            double rate;
+            if (cosine)
+            {
+                if (warm > 0 && e < warm)
+                    rate = lr * (e + 1.0) / warm;
+                else
+                {
+                    int span = planned - 1 - warm;
+                    double frac = span > 0 ? (double)(e - warm) / span : 1.0;
+                    double minFrac = options.CosineMinFraction;
+                    rate = lr * (minFrac + (1.0 - minFrac) * 0.5 * (1.0 + Math.Cos(Math.PI * frac)));
+                }
+            }
+            else
+            {
+                rate = lr;
+            }
+
             // Fisher-Yates with the epoch rng, then take the whole set.
             for (int i = order.Length - 1; i > 0; i--)
             {
@@ -813,7 +1081,8 @@ public sealed class TransformerLM
             for (int start = 0; start < epochWindowCount; start += _cfg.BatchSize)
             {
                 int end = Math.Min(epochWindowCount, start + _cfg.BatchSize);
-                double loss = TrainBatch(windowsX, windowsY, windowsK, order, start, end, lr);
+                double loss = TrainBatch(windowsX, windowsY, windowsK, order, start, end, rate,
+                    options.LabelSmoothing);
                 if (double.IsNaN(initialLoss)) initialLoss = loss;
                 lossSum += loss * (end - start);
                 lossN += end - start;
@@ -821,7 +1090,7 @@ public sealed class TransformerLM
             finalLoss = lossN > 0 ? lossSum / lossN : finalLoss;
             _lastLoss = finalLoss;
             perEpoch.Add(finalLoss);
-            rates.Add(lr);
+            rates.Add(rate);
             ran = e + 1;
 
             // Held-out loss after this epoch's updates — the metric early
@@ -853,7 +1122,7 @@ public sealed class TransformerLM
                 stoppedEarly = true;
                 break;
             }
-            lr *= options.Decay;
+            if (!cosine) lr *= options.Decay;
         }
 
         // Roll the weights back to the best monitored epoch (default on):
@@ -867,6 +1136,8 @@ public sealed class TransformerLM
         }
 
         _epochsTrained += ran;
+        // The taught words have now trained — they are no longer "new".
+        _recentWordIds.Clear();
         clock.Stop();
         return new TransformerTrainingReport
         {
@@ -942,11 +1213,16 @@ public sealed class TransformerLM
     // batch's mean loss over the UNMASKED positions (a window of content
     // length k trains positions 0..k-1 only — the tail positions hold no
     // meaningful targets).
-    private double TrainBatch(List<int[]> xs, List<int[]> ys, List<int> ks, int[] order, int start, int end, double lr)
+    private static bool HasContent(string? s) =>
+        !string.IsNullOrWhiteSpace(s);
+
+    private double TrainBatch(List<int[]> xs, List<int[]> ys, List<int> ks,
+        int[] order, int start, int end, double lr, double labelSmoothing)
     {
         int t = _cfg.ContextLen, v = _vocab.Count;
         var grads = NewGrads();
         double lossSum = 0;
+        double eps = Math.Clamp(labelSmoothing, 0.0, 0.9);
 
         for (int s = start; s < end; s++)
         {
@@ -956,6 +1232,11 @@ public sealed class TransformerLM
 
             // Cross-entropy + softmax over the whole vocabulary, at the
             // unmasked positions (0..k-1); masked positions get zero gradient.
+            // With label smoothing ε the one-hot target becomes
+            // (1−ε)·one-hot + ε/vocab — gradient P − target, loss
+            // −[(1−ε)·logP_t + ε/V·Σ logP_i] — which stops a tiny model
+            // driving confidence to 1 on few-shot tokens and calibrates the
+            // eos/answer decisions the chat protocol depends on.
             var dLogits = new double[t][];
             double windowLoss = 0;
             for (int p = 0; p < t; p++)
@@ -967,14 +1248,18 @@ public sealed class TransformerLM
                     continue;
                 }
                 double lossRow = 0;
+                double uniform = eps / v;
                 for (int i = 0; i < v; i++)
                 {
                     row[i] = cache.Probs[p][i];
+                    double lp = Math.Log(Math.Max(cache.Probs[p][i], 1e-12));
                     if (i == targets[p])
                     {
-                        lossRow -= Math.Log(Math.Max(cache.Probs[p][i], 1e-12));
-                        row[i] -= 1.0;
+                        lossRow -= (1.0 - eps) * lp;
+                        row[i] -= 1.0 - eps;
                     }
+                    lossRow -= uniform * lp;
+                    row[i] -= uniform;
                 }
                 for (int i = 0; i < v; i++) row[i] /= k;   // mean over trained positions
                 dLogits[p] = row;
@@ -1005,8 +1290,8 @@ public sealed class TransformerLM
         public double[][] X0 = [];
         /// <summary>One cache per block application (stack × loop), in forward order.</summary>
         public List<LayerCache> Layers = [];
-        /// <summary>Final LayerNorm's per-row mean and 1/std, kept for the backward pass.</summary>
-        public double[] LnFMean = [], LnFInvStd = [];
+        /// <summary>Final norm's per-row statistics (LayerNorm: mean + 1/std; RMSNorm: 1/rms only) and normalized inputs/outputs.</summary>
+        public double[] LnFMean = [], LnFInvStd = [], LnFRmsInv = [];
         /// <summary>Final LayerNorm's normalized inputs and outputs — [ContextLen][Dim].</summary>
         public double[][] LnFHat = [], LnFOut = [];
         /// <summary>Raw logits and softmax probabilities over the vocabulary — [ContextLen][Vocab].</summary>
@@ -1017,12 +1302,14 @@ public sealed class TransformerLM
     {
         /// <summary>Residual stream entering this block application — [ContextLen][Dim].</summary>
         public double[][] XIn = [];
-        /// <summary>Attention LayerNorm's per-row mean and 1/std (backward pass).</summary>
-        public double[] Mean1 = [], InvStd1 = [];
-        /// <summary>Attention LayerNorm's normalized inputs and outputs.</summary>
+        /// <summary>Attention norm's per-row statistics (LayerNorm: mean + 1/std; RMSNorm: 1/rms only).</summary>
+        public double[] Mean1 = [], InvStd1 = [], Rms1Inv = [];
+        /// <summary>Attention norm's normalized inputs and outputs.</summary>
         public double[][] Ln1Hat = [], Ln1Out = [];
-        /// <summary>Per-position query / key / value projections — [ContextLen][Dim].</summary>
+        /// <summary>Per-position query / key / value projections — [ContextLen][Dim] / [ContextLen][KvDim].</summary>
         public double[][] Q = [], K = [], V = [];
+        /// <summary>Pre-RoPE query / key projections (null when positions are learned — Q/K then already are).</summary>
+        public double[][]? QPre, KPre;
         /// <summary>Attention probabilities after dropout — what the forward pass actually weighted the values with.</summary>
         public double[][][] Attn = [];        // [H][T][T] post-dropout probabilities (what the forward used)
         /// <summary>Pre-dropout softmax output, same shape — the softmax backward differentiates through these.</summary>
@@ -1033,13 +1320,15 @@ public sealed class TransformerLM
         public double[][] AttnConcat = [], AttnProj = [];
         /// <summary>Residual stream after the attention sub-layer (block input + projected attention).</summary>
         public double[][] X2 = [];
-        /// <summary>Feed-forward LayerNorm's per-row mean and 1/std (backward pass).</summary>
-        public double[] Mean2 = [], InvStd2 = [];
-        /// <summary>Feed-forward LayerNorm's normalized inputs and outputs.</summary>
+        /// <summary>Feed-forward norm's per-row statistics (LayerNorm: mean + 1/std; RMSNorm: 1/rms only).</summary>
+        public double[] Mean2 = [], InvStd2 = [], Rms2Inv = [];
+        /// <summary>Feed-forward norm's normalized inputs and outputs.</summary>
         public double[][] Ln2Hat = [], Ln2Out = [];
-        /// <summary>FFN pre-activations and GELU outputs — [ContextLen][FfnDim].</summary>
+        /// <summary>FFN pre-activations (Gelu: the single hidden projection; SwiGlu: the GATE projection) and hidden activations — [ContextLen][FfnDim].</summary>
         public double[][] FPre = [], FGel = [];
-        /// <summary>Inverted dropout mask on the GELU activations; null when dropout is off or not training.</summary>
+        /// <summary>SwiGLU up-projection pre-activations — [ContextLen][FfnDim] (empty for Gelu).</summary>
+        public double[][] UPre = [];
+        /// <summary>Inverted dropout mask on the hidden activations; null when dropout is off or not training.</summary>
         public double[][]? FMask;
         /// <summary>FFN output projection and the block's outgoing residual stream — [ContextLen][Dim].</summary>
         public double[][] FOut = [], XOut = [];
@@ -1050,13 +1339,21 @@ public sealed class TransformerLM
         int d = _cfg.Dim, t = _cfg.ContextLen;
         var cache = new WindowCache { Tokens = tokens };
 
-        // Embeddings: token + learned position.
+        // Embeddings: token (+ learned position; RoPE rotates inside the
+        // attention sub-layer instead — no position table exists).
         var x0 = new double[t][];
         for (int p = 0; p < t; p++)
         {
             var row = new double[d];
             int tok = tokens[p];
-            for (int c = 0; c < d; c++) row[c] = _wte[tok][c] + _wpe[p][c];
+            if (UsesRope)
+            {
+                for (int c = 0; c < d; c++) row[c] = _wte[tok][c];
+            }
+            else
+            {
+                for (int c = 0; c < d; c++) row[c] = _wte[tok][c] + _wpe[p][c];
+            }
             x0[p] = row;
         }
         cache.X0 = x0;
@@ -1077,9 +1374,20 @@ public sealed class TransformerLM
             }
         }
 
-        // Final LayerNorm.
-        var (lnOut, lnHat, mean, invStd) = LayerNormForward(a, _lnFG, _lnFB);
-        cache.LnFOut = lnOut; cache.LnFHat = lnHat; cache.LnFMean = mean; cache.LnFInvStd = invStd;
+        // Final norm.
+        double[][] lnOut, lnHat; double[] lnMean, lnInvStd;
+        if (UsesRms)
+        {
+            (lnOut, lnInvStd) = RmsNormForward(a, _lnFG);
+            lnHat = []; lnMean = [];
+            cache.LnFRmsInv = lnInvStd;
+        }
+        else
+        {
+            (lnOut, lnHat, lnMean, lnInvStd) = LayerNormForward(a, _lnFG, _lnFB);
+            cache.LnFMean = lnMean; cache.LnFInvStd = lnInvStd;
+        }
+        cache.LnFOut = lnOut; cache.LnFHat = lnHat;
 
         // Weight-tied head: logits = hf @ Wte^T  →  [T][V]
         var logits = new double[t][];
@@ -1108,17 +1416,36 @@ public sealed class TransformerLM
     private void ForwardBlock(BlockParams b, LayerCache lc, bool training)
     {
         int d = _cfg.Dim, t = _cfg.ContextLen, h = _cfg.Heads, dh = d / h, f = d * _cfg.FfnMult;
+        int kvH = _cfg.EffectiveKvHeads, kvDim = kvH * dh, headsPerKv = h / kvH;
 
-        // ---- sub-layer 1: attention over LayerNorm(residual) ----
-        var (ln1Out, ln1Hat, mean1, invStd1) = LayerNormForward(lc.XIn, b.Ln1G, b.Ln1B);
-        lc.Ln1Out = ln1Out; lc.Ln1Hat = ln1Hat; lc.Mean1 = mean1; lc.InvStd1 = invStd1;
+        // ---- sub-layer 1: attention over norm(residual) ----
+        double[][] ln1Out;
+        if (UsesRms)
+        {
+            (ln1Out, var inv1) = RmsNormForward(lc.XIn, b.Ln1G);
+            lc.Rms1Inv = inv1;
+        }
+        else
+        {
+            var (o1, hat1, m1, iv1) = LayerNormForward(lc.XIn, b.Ln1G, b.Ln1B);
+            lc.Ln1Hat = hat1; lc.Mean1 = m1; lc.InvStd1 = iv1;
+            ln1Out = o1;
+        }
+        lc.Ln1Out = ln1Out;
 
         var q = MatMulAdd(ln1Out, b.Wq, b.Bq);   // [T][D]
-        var k = MatMulAdd(ln1Out, b.Wk, b.Bk);
+        var k = MatMulAdd(ln1Out, b.Wk, b.Bk);   // [T][KvDim]
         var v = MatMulAdd(ln1Out, b.Wv, b.Bv);
+        if (UsesRope)
+        {
+            lc.QPre = q; lc.KPre = k;
+            q = RopeRotate(q, 0);                // Q: all heads share the position angle
+            k = RopeRotate(k, 0);                // K: same angle, kv-head slices only
+        }
         lc.Q = q; lc.K = k; lc.V = v;
 
-        // Causal multi-head attention.
+        // Causal multi-head attention (GQA: each query head reads the shared
+        // key/value head kvHead = head / headsPerKv).
         var attnRaw = new double[h][][];
         var attnUsed = new double[h][][];
         double[][][]? attnMask = null;
@@ -1127,6 +1454,8 @@ public sealed class TransformerLM
 
         for (int head = 0; head < h; head++)
         {
+            int kvHead = head / headsPerKv;
+            int kOff = kvHead * dh;
             var scores = new double[t][];
             for (int i = 0; i < t; i++)
             {
@@ -1135,7 +1464,7 @@ public sealed class TransformerLM
                 {
                     double sum = 0;
                     for (int c = 0; c < dh; c++)
-                        sum += q[i][head * dh + c] * k[j][head * dh + c];
+                        sum += q[i][head * dh + c] * k[j][kOff + c];
                     row[j] = sum * scale;
                 }
                 for (int j = i + 1; j < t; j++) row[j] = -1e9;  // masked future
@@ -1178,12 +1507,15 @@ public sealed class TransformerLM
         {
             var row = new double[d];
             for (int head = 0; head < h; head++)
+            {
+                int kOff = (head / headsPerKv) * dh;
                 for (int c = 0; c < dh; c++)
                 {
                     double sum = 0;
-                    for (int j = 0; j < t; j++) sum += attnUsed[head][i][j] * v[j][head * dh + c];
+                    for (int j = 0; j < t; j++) sum += attnUsed[head][i][j] * v[j][kOff + c];
                     row[head * dh + c] = sum;
                 }
+            }
             concat[i] = row;
         }
         lc.AttnConcat = concat;
@@ -1201,15 +1533,57 @@ public sealed class TransformerLM
         }
         lc.X2 = x2;
 
-        // ---- sub-layer 2: feed-forward over LayerNorm(residual) ----
-        var (ln2Out, ln2Hat, mean2, invStd2) = LayerNormForward(x2, b.Ln2G, b.Ln2B);
-        lc.Ln2Out = ln2Out; lc.Ln2Hat = ln2Hat; lc.Mean2 = mean2; lc.InvStd2 = invStd2;
+        // ---- sub-layer 2: feed-forward over norm(residual) ----
+        double[][] ln2Out;
+        if (UsesRms)
+        {
+            (ln2Out, var inv2) = RmsNormForward(x2, b.Ln2G);
+            lc.Rms2Inv = inv2;
+        }
+        else
+        {
+            var (o2, hat2, m2, iv2) = LayerNormForward(x2, b.Ln2G, b.Ln2B);
+            lc.Ln2Hat = hat2; lc.Mean2 = m2; lc.InvStd2 = iv2;
+            ln2Out = o2;
+        }
+        lc.Ln2Out = ln2Out;
 
-        var fPre = MatMulAdd(ln2Out, b.F1, b.Bf1);   // [T][F]
+        var fPre = MatMulAdd(ln2Out, b.F1, b.Bf1);   // Gelu: hidden; SwiGlu: gate — [T][F]
         lc.FPre = fPre;
-        var fGel = new double[t][];
+        var fHid = new double[t][];
         double[][]? fMask = null;
-        if (training && _cfg.Dropout > 0)
+        if (UsesSwiGlu)
+        {
+            var uPre = MatMulAdd(ln2Out, b.F3, b.Bf3);
+            lc.UPre = uPre;
+            if (training && _cfg.Dropout > 0)
+            {
+                fMask = new double[t][];
+                double keep = 1.0 - _cfg.Dropout;
+                for (int i = 0; i < t; i++)
+                {
+                    var grow = new double[f];
+                    var mrow = new double[f];
+                    for (int c = 0; c < f; c++)
+                    {
+                        mrow[c] = _rng.NextDouble() < _cfg.Dropout ? 0.0 : 1.0 / keep;
+                        grow[c] = Silu(fPre[i][c]) * uPre[i][c] * mrow[c];
+                    }
+                    fHid[i] = grow;
+                    fMask[i] = mrow;
+                }
+            }
+            else
+            {
+                for (int i = 0; i < t; i++)
+                {
+                    var grow = new double[f];
+                    for (int c = 0; c < f; c++) grow[c] = Silu(fPre[i][c]) * uPre[i][c];
+                    fHid[i] = grow;
+                }
+            }
+        }
+        else if (training && _cfg.Dropout > 0)
         {
             fMask = new double[t][];
             double keep = 1.0 - _cfg.Dropout;
@@ -1222,7 +1596,7 @@ public sealed class TransformerLM
                     mrow[c] = _rng.NextDouble() < _cfg.Dropout ? 0.0 : 1.0 / keep;
                     grow[c] = DeepNet.Gelu(fPre[i][c]) * mrow[c];
                 }
-                fGel[i] = grow;
+                fHid[i] = grow;
                 fMask[i] = mrow;
             }
         }
@@ -1232,12 +1606,12 @@ public sealed class TransformerLM
             {
                 var grow = new double[f];
                 for (int c = 0; c < f; c++) grow[c] = DeepNet.Gelu(fPre[i][c]);
-                fGel[i] = grow;
+                fHid[i] = grow;
             }
         }
-        lc.FGel = fGel; lc.FMask = fMask;
+        lc.FGel = fHid; lc.FMask = fMask;
 
-        var fOut = MatMulAdd(fGel, b.F2, b.Bf2);
+        var fOut = MatMulAdd(fHid, b.F2, b.Bf2);
         lc.FOut = fOut;
 
         // Residual 2.
@@ -1249,6 +1623,68 @@ public sealed class TransformerLM
             xOut[i] = row;
         }
         lc.XOut = xOut;
+    }
+
+    // Applies RoPE to every position row of a projected tensor: pair
+    // (c, c+half) of each head rotates by the position's angle. Returns the
+    // rotated copy (the input cache keeps the pre-rotation values). The head
+    // count follows the tensor's width — full heads for Q, kv heads for K.
+    private double[][] RopeRotate(double[][] x, int kvOffsetHeads)
+    {
+        int d = _cfg.Dim, t = _cfg.ContextLen;
+        int dh = d / _cfg.Heads, half = dh / 2;
+        var outY = new double[t][];
+        for (int p = 0; p < t; p++)
+        {
+            var cos = _ropeCos![p];
+            var sin = _ropeSin![p];
+            var row = new double[x[p].Length];
+            for (int c = 0; c < d && c < row.Length; c++) row[c] = x[p][c];
+            int heads = x[p].Length / dh;
+            for (int head = 0; head < heads; head++)
+            {
+                int off = head * dh;
+                for (int i = 0; i < half; i++)
+                {
+                    double a = row[off + i], b2 = row[off + half + i];
+                    row[off + i] = a * cos[i] - b2 * sin[i];
+                    row[off + half + i] = b2 * cos[i] + a * sin[i];
+                }
+            }
+            outY[p] = row;
+        }
+        return outY;
+    }
+
+    // RoPE backward — the rotation is orthogonal, so the input gradient is the
+    // same rotation with the NEGATED angle (transpose of the Jacobian). Head
+    // count follows the tensor's width (Q gradients are full-width, K
+    // gradients are kv-width).
+    private double[][] RopeUnrotate(double[][] dx)
+    {
+        int d = _cfg.Dim, t = _cfg.ContextLen;
+        int dh = d / _cfg.Heads, half = dh / 2;
+        var outY = new double[t][];
+        for (int p = 0; p < t; p++)
+        {
+            var cos = _ropeCos![p];
+            var sin = _ropeSin![p];
+            var row = new double[dx[p].Length];
+            for (int c = 0; c < d && c < row.Length; c++) row[c] = dx[p][c];
+            int heads = dx[p].Length / dh;
+            for (int head = 0; head < heads; head++)
+            {
+                int off = head * dh;
+                for (int i = 0; i < half; i++)
+                {
+                    double a = row[off + i], b2 = row[off + half + i];
+                    row[off + i] = a * cos[i] + b2 * sin[i];
+                    row[off + half + i] = b2 * cos[i] - a * sin[i];
+                }
+            }
+            outY[p] = row;
+        }
+        return outY;
     }
 
     // ------------------------------------------------------------------
@@ -1275,33 +1711,36 @@ public sealed class TransformerLM
         public double[] GBq = [], GBk = [], GBv = [], GBo = [];
         /// <summary>Gradients of the feed-forward sub-layer's LayerNorm gain and bias.</summary>
         public double[] GLn2G = [], GLn2B = [];
-        /// <summary>Gradients of the two FFN projection weights.</summary>
-        public double[][] GF1 = [], GF2 = [];
-        /// <summary>Gradients of the two FFN projection biases.</summary>
-        public double[] GBf1 = [], GBf2 = [];
+        /// <summary>Gradients of the FFN projection weights (F3 = SwiGLU's up projection; empty for Gelu).</summary>
+        public double[][] GF1 = [], GF2 = [], GF3 = [];
+        /// <summary>Gradients of the FFN projection biases (empty when the config drops biases).</summary>
+        public double[] GBf1 = [], GBf2 = [], GBf3 = [];
     }
 
     private GradSet NewGrads()
     {
         int d = _cfg.Dim, t = _cfg.ContextLen, f = d * _cfg.FfnMult;
+        int kvDim = KvDim;
         var gs = new GradSet
         {
             GWte = Empty(_wte.Length, d),
-            GWpe = Empty(t, d),
-            GLnFG = Zeros(d),
-            GLnFB = Zeros(d),
+            GWpe = Empty(_wpe.Length, d),
+            GLnFG = Zeros(_lnFG.Length),
+            GLnFB = Zeros(_lnFB.Length),
             Blocks = new BlockGrads[_blocks.Length],
         };
         for (int l = 0; l < _blocks.Length; l++)
         {
+            var b = _blocks[l];
             gs.Blocks[l] = new BlockGrads
             {
-                GLn1G = Zeros(d), GLn1B = Zeros(d),
-                GWq = Empty(d, d), GWk = Empty(d, d), GWv = Empty(d, d), GWo = Empty(d, d),
-                GBq = Zeros(d), GBk = Zeros(d), GBv = Zeros(d), GBo = Zeros(d),
-                GLn2G = Zeros(d), GLn2B = Zeros(d),
-                GF1 = Empty(f, d), GF2 = Empty(d, f),
-                GBf1 = Zeros(f), GBf2 = Zeros(d),
+                GLn1G = Zeros(d), GLn1B = Zeros(b.Ln1B.Length),
+                GWq = Empty(d, d), GWk = Empty(kvDim, d), GWv = Empty(kvDim, d), GWo = Empty(d, d),
+                GBq = Zeros(b.Bq.Length), GBk = Zeros(b.Bk.Length),
+                GBv = Zeros(b.Bv.Length), GBo = Zeros(b.Bo.Length),
+                GLn2G = Zeros(d), GLn2B = Zeros(b.Ln2B.Length),
+                GF1 = Empty(f, d), GF2 = Empty(d, f), GF3 = Empty(b.F3.Length, d),
+                GBf1 = Zeros(b.Bf1.Length), GBf2 = Zeros(b.Bf2.Length), GBf3 = Zeros(b.Bf3.Length),
             };
         }
         return gs;
@@ -1330,8 +1769,14 @@ public sealed class TransformerLM
             dLnF[p] = row;
         }
 
-        // Final LayerNorm backward.
-        var dFinal = LayerNormBackward(dLnF, cache.LnFHat, _lnFG, cache.LnFInvStd, g.GLnFG, g.GLnFB);
+        // Final norm backward (RMS or LayerNorm). RMS backward needs the
+        // norm's INPUT — the last block application's output, which the cache
+        // holds in Layers[^1].XOut.
+        double[][] dFinal;
+        if (UsesRms)
+            dFinal = RmsNormBackward(dLnF, cache.Layers[^1].XOut, _lnFG, cache.LnFRmsInv, g.GLnFG);
+        else
+            dFinal = LayerNormBackward(dLnF, cache.LnFHat, _lnFG, cache.LnFInvStd, g.GLnFG, g.GLnFB);
 
         // Blocks, top-down; the gradient entering one application is the
         // previous application's output grad. cache.Layers holds one entry
@@ -1342,14 +1787,22 @@ public sealed class TransformerLM
         for (int l = cache.Layers.Count - 1; l >= 0; l--)
             dUp = BackwardBlock(_blocks[l % _blocks.Length], cache.Layers[l], dUp, g.Blocks[l % _blocks.Length], g);
 
-        // Embedding gradients: X0[p] = Wte[tok] + Wpe[p].
+        // Embedding gradients: X0[p] = Wte[tok] (+ Wpe[p] when positions are learned).
         for (int p = 0; p < t; p++)
         {
             int tok = cache.Tokens[p];
-            for (int c = 0; c < d; c++)
+            var dRow = dUp[p];
+            if (UsesRope)
             {
-                g.GWte[tok][c] += dUp[p][c];
-                g.GWpe[p][c] += dUp[p][c];
+                for (int c = 0; c < d; c++) g.GWte[tok][c] += dRow[c];
+            }
+            else
+            {
+                for (int c = 0; c < d; c++)
+                {
+                    g.GWte[tok][c] += dRow[c];
+                    g.GWpe[p][c] += dRow[c];
+                }
             }
         }
     }
@@ -1357,6 +1810,7 @@ public sealed class TransformerLM
     private double[][] BackwardBlock(BlockParams b, LayerCache lc, double[][] dOut, BlockGrads gb, GradSet g)
     {
         int d = _cfg.Dim, t = _cfg.ContextLen, h = _cfg.Heads, dh = d / h, f = d * _cfg.FfnMult;
+        int kvH = _cfg.EffectiveKvHeads, kvDim = kvH * dh, headsPerKv = h / kvH;
 
         // Residual 2: XOut = X2 + FOut.
         var dX2 = new double[t][];
@@ -1369,8 +1823,8 @@ public sealed class TransformerLM
             dX2[i] = r1; dFOut[i] = r2;
         }
 
-        // FFN backward: FOut = FGel @ F2^T + Bf2.
-        var dFGel = new double[t][];
+        // FFN backward: FOut = Hid @ F2^T (+ bias).
+        var dHid = new double[t][];
         for (int i = 0; i < t; i++)
         {
             var row = new double[f];
@@ -1384,54 +1838,124 @@ public sealed class TransformerLM
                 }
                 row[r] = sum;
             }
-            dFGel[i] = row;
+            dHid[i] = row;
         }
-        for (int i = 0; i < t; i++)
-            for (int c = 0; c < d; c++)
-                gb.GBf2[c] += dFOut[i][c];
+        if (b.Bf2.Length > 0)
+            for (int i = 0; i < t; i++)
+                for (int c = 0; c < d; c++)
+                    gb.GBf2[c] += dFOut[i][c];
 
-        // Dropout mask, then GELU derivative.
-        for (int i = 0; i < t; i++)
+        if (UsesSwiGlu)
         {
-            for (int r = 0; r < f; r++)
+            // SwiGlu backward: Hid = silu(Gate) ⊙ Up — the dropout mask (kept
+            // on the product) applies first, then the two branch gradients:
+            // dUp = dHid ⊙ silu(Gate);  dGate = dHid ⊙ Up ⊙ silu'(Gate).
+            var dUp = new double[t][];
+            var dGate = dHid;   // dHid's buffer becomes dGate in place
+            for (int i = 0; i < t; i++)
             {
-                if (lc.FMask is not null) dFGel[i][r] *= lc.FMask[i][r];
-                dFGel[i][r] *= GeluGrad(lc.FPre[i][r]);
-            }
-        }
-
-        // F1 backward: FPre = Ln2Out @ F1^T + Bf1.
-        var dLn2 = new double[t][];
-        for (int i = 0; i < t; i++)
-        {
-            var row = new double[d];
-            for (int c = 0; c < d; c++)
-            {
-                double sum = 0;
+                var up = lc.UPre[i];
+                var gate = lc.FPre[i];
+                if (lc.FMask is not null)
+                    for (int r = 0; r < f; r++) dHid[i][r] *= lc.FMask[i][r];
+                var dUpRow = new double[f];
                 for (int r = 0; r < f; r++)
                 {
-                    sum += dFGel[i][r] * b.F1[r][c];
-                    gb.GF1[r][c] += dFGel[i][r] * lc.Ln2Out[i][c];
+                    double sg = Silu(gate[r]);
+                    dUpRow[r] = dHid[i][r] * sg;
+                    dHid[i][r] = dHid[i][r] * up[r] * SiluGrad(gate[r]);
                 }
-                row[c] = sum;
+                dUp[i] = dUpRow;
             }
-            dLn2[i] = row;
-        }
-        for (int i = 0; i < t; i++)
-            for (int r = 0; r < f; r++)
-                gb.GBf1[r] += dFGel[i][r];
 
-        // LayerNorm 2 backward, plus residual 1.
-        var dX2FromLn = LayerNormBackward(dLn2, lc.Ln2Hat, b.Ln2G, lc.InvStd2, gb.GLn2G, gb.GLn2B);
-        for (int i = 0; i < t; i++)
-            for (int c = 0; c < d; c++)
-                dX2[i][c] += dX2FromLn[i][c];
+            // F3 (up) backward: UpPre = Ln2Out @ F3^T.
+            var dLn2FromUp = new double[t][];
+            for (int i = 0; i < t; i++)
+            {
+                var row = new double[d];
+                for (int c = 0; c < d; c++)
+                {
+                    double sum = 0;
+                    for (int r = 0; r < f; r++)
+                    {
+                        sum += dUp[i][r] * b.F3[r][c];
+                        gb.GF3[r][c] += dUp[i][r] * lc.Ln2Out[i][c];
+                    }
+                    row[c] = sum;
+                }
+                dLn2FromUp[i] = row;
+            }
+            if (b.Bf3.Length > 0)
+                for (int i = 0; i < t; i++)
+                    for (int r = 0; r < f; r++)
+                        gb.GBf3[r] += dUp[i][r];
+
+            // F1 (gate) backward: GatePre = Ln2Out @ F1^T — accumulate into the
+            // same dLn2 (both branches read the same normed input).
+            for (int i = 0; i < t; i++)
+                for (int c = 0; c < d; c++)
+                {
+                    double sum = 0;
+                    for (int r = 0; r < f; r++)
+                    {
+                        sum += dGate[i][r] * b.F1[r][c];
+                        gb.GF1[r][c] += dGate[i][r] * lc.Ln2Out[i][c];
+                    }
+                    dLn2FromUp[i][c] += sum;
+                }
+            if (b.Bf1.Length > 0)
+                for (int i = 0; i < t; i++)
+                    for (int r = 0; r < f; r++)
+                        gb.GBf1[r] += dGate[i][r];
+
+            var dX2FromLn2 = Norm2Backward(b, lc, dLn2FromUp, gb);
+            for (int i = 0; i < t; i++)
+                for (int c = 0; c < d; c++)
+                    dX2[i][c] += dX2FromLn2[i][c];
+        }
+        else
+        {
+            // Gelu backward: dropout mask, then the tanh-GELU derivative.
+            for (int i = 0; i < t; i++)
+                for (int r = 0; r < f; r++)
+                {
+                    if (lc.FMask is not null) dHid[i][r] *= lc.FMask[i][r];
+                    dHid[i][r] *= GeluGrad(lc.FPre[i][r]);
+                }
+
+            // F1 backward: FPre = Ln2Out @ F1^T.
+            var dLn2 = new double[t][];
+            for (int i = 0; i < t; i++)
+            {
+                var row = new double[d];
+                for (int c = 0; c < d; c++)
+                {
+                    double sum = 0;
+                    for (int r = 0; r < f; r++)
+                    {
+                        sum += dHid[i][r] * b.F1[r][c];
+                        gb.GF1[r][c] += dHid[i][r] * lc.Ln2Out[i][c];
+                    }
+                    row[c] = sum;
+                }
+                dLn2[i] = row;
+            }
+            if (b.Bf1.Length > 0)
+                for (int i = 0; i < t; i++)
+                    for (int r = 0; r < f; r++)
+                        gb.GBf1[r] += dHid[i][r];
+
+            var dX2FromLn2 = Norm2Backward(b, lc, dLn2, gb);
+            for (int i = 0; i < t; i++)
+                for (int c = 0; c < d; c++)
+                    dX2[i][c] += dX2FromLn2[i][c];
+        }
 
         // Residual 1: X2 = XIn + AttnProj.
         var dXIn = dX2;              // gradient into the block input (plus attention path below)
         var dProj = dX2;             // gradient into Wo output — same array, adds are separable
 
-        // Wo backward: AttnProj = Concat @ Wo^T + Bo.
+        // Wo backward: AttnProj = Concat @ Wo^T (+ bias).
         var dConcat = new double[t][];
         for (int i = 0; i < t; i++)
         {
@@ -1448,18 +1972,21 @@ public sealed class TransformerLM
             }
             dConcat[i] = row;
         }
-        for (int i = 0; i < t; i++)
-            for (int c = 0; c < d; c++)
-                gb.GBo[c] += dProj[i][c];
+        if (b.Bo.Length > 0)
+            for (int i = 0; i < t; i++)
+                for (int c = 0; c < d; c++)
+                    gb.GBo[c] += dProj[i][c];
 
-        // Attention backward, per head.
+        // Attention backward, per head (GQA: dK/dV accumulate into the SHARED
+        // kv-head slice from every query head that reads it).
         var dQ = new double[t][];
         var dK = new double[t][];
         var dV = new double[t][];
-        for (int i = 0; i < t; i++) { dQ[i] = new double[d]; dK[i] = new double[d]; dV[i] = new double[d]; }
+        for (int i = 0; i < t; i++) { dQ[i] = new double[d]; dK[i] = new double[kvDim]; dV[i] = new double[kvDim]; }
 
         for (int head = 0; head < h; head++)
         {
+            int kOff = (head / headsPerKv) * dh;
             var probsUsed = lc.Attn[head];   // what the forward weighted V with
             var probsRaw = lc.AttnRaw[head]; // what softmax actually produced
             var mask = lc.AttnMask?[head];
@@ -1472,21 +1999,20 @@ public sealed class TransformerLM
             }
 
             // dVh = Aused^T dOh ; dAh = dOh Vh^T
-            var dVh = new double[t][];
             var dAh = new double[t][];
-            for (int j = 0; j < t; j++) { dVh[j] = new double[dh]; dAh[j] = new double[t]; }
+            for (int i = 0; i < t; i++) dAh[i] = new double[t];
 
             for (int i = 0; i < t; i++)
                 for (int j = 0; j < t; j++)
                     for (int c = 0; c < dh; c++)
-                        dAh[i][j] += dOh[j][c] * lc.V[j][head * dh + c];
+                        dAh[i][j] += dOh[j][c] * lc.V[j][kOff + c];
 
             for (int j = 0; j < t; j++)
                 for (int c = 0; c < dh; c++)
                 {
                     double s = 0;
                     for (int i = 0; i < t; i++) s += probsUsed[i][j] * dOh[i][c];
-                    dVh[j][c] = s;
+                    dV[j][kOff + c] += s;
                 }
 
             // Backward through attention dropout (identity scaled by the mask),
@@ -1504,7 +2030,8 @@ public sealed class TransformerLM
                     dAh[i][j] = probsRaw[i][j] * (dAh[i][j] - dot);
             }
 
-            // dQh = dS Kh / sqrt(dh); dKh = dS^T Qh / sqrt(dh).
+            // dQh = dS Kh / sqrt(dh); dKh = dS^T Qh / sqrt(dh) — dKh lands in
+            // this head's SHARED kv slice.
             double scale = 1.0 / Math.Sqrt(dh);
             for (int i = 0; i < t; i++)
                 for (int j = 0; j < t; j++)
@@ -1513,51 +2040,81 @@ public sealed class TransformerLM
                     if (s == 0) continue;
                     for (int c = 0; c < dh; c++)
                     {
-                        dQ[i][head * dh + c] += s * lc.K[j][head * dh + c];
-                        dK[j][head * dh + c] += s * lc.Q[i][head * dh + c];
+                        dQ[i][head * dh + c] += s * lc.K[j][kOff + c];
+                        dK[j][kOff + c] += s * lc.Q[i][head * dh + c];
                     }
                 }
-
-            for (int j = 0; j < t; j++)
-                for (int c = 0; c < dh; c++)
-                    dV[j][head * dh + c] += dVh[j][c];
         }
 
-        // QKV projection backward: Q = Ln1Out @ Wq^T + Bq (same for K, V).
+        // RoPE backward: unrotate the Q/K gradients back to projection space
+        // (the rotation is orthogonal — the transpose is the negated angle).
+        var dQProj = UsesRope ? RopeUnrotate(dQ) : dQ;
+        var dKProj = UsesRope ? RopeUnrotate(dK) : dK;
+
+        // QKV projection backward: Q = Ln1Out @ Wq^T (+ bias); K/V read the
+        // GQA-shaped [KvDim][Dim] weights.
         var dLn1 = new double[t][];
         for (int i = 0; i < t; i++)
         {
             var row = new double[d];
+            var dq = dQProj[i];
+            var dk = dKProj[i];
+            var dv = dV[i];
             for (int c = 0; c < d; c++)
             {
                 double sum = 0;
                 for (int r = 0; r < d; r++)
                 {
-                    double dq = dQ[i][r], dk = dK[i][r], dv = dV[i][r];
-                    if (dq != 0) { sum += dq * b.Wq[r][c]; gb.GWq[r][c] += dq * lc.Ln1Out[i][c]; }
-                    if (dk != 0) { sum += dk * b.Wk[r][c]; gb.GWk[r][c] += dk * lc.Ln1Out[i][c]; }
-                    if (dv != 0) { sum += dv * b.Wv[r][c]; gb.GWv[r][c] += dv * lc.Ln1Out[i][c]; }
+                    double gq = dq[r];
+                    if (gq != 0) { sum += gq * b.Wq[r][c]; gb.GWq[r][c] += gq * lc.Ln1Out[i][c]; }
+                }
+                for (int r = 0; r < kvDim; r++)
+                {
+                    double gk = dk[r], gv = dv[r];
+                    if (gk != 0) { sum += gk * b.Wk[r][c]; gb.GWk[r][c] += gk * lc.Ln1Out[i][c]; }
+                    if (gv != 0) { sum += gv * b.Wv[r][c]; gb.GWv[r][c] += gv * lc.Ln1Out[i][c]; }
                 }
                 row[c] = sum;
             }
             dLn1[i] = row;
         }
-        for (int i = 0; i < t; i++)
-            for (int c = 0; c < d; c++)
+        if (b.Bq.Length > 0 || b.Bk.Length > 0)
+            for (int i = 0; i < t; i++)
             {
-                gb.GBq[c] += dQ[i][c];
-                gb.GBk[c] += dK[i][c];
-                gb.GBv[c] += dV[i][c];
+                for (int c = 0; c < d; c++) gb.GBq[c] += dQProj[i][c];
+                for (int c = 0; c < kvDim; c++)
+                {
+                    gb.GBk[c] += dKProj[i][c];
+                    gb.GBv[c] += dV[i][c];
+                }
             }
 
-        // LayerNorm 1 backward adds into the block-input gradient.
-        var dXInFromLn = LayerNormBackward(dLn1, lc.Ln1Hat, b.Ln1G, lc.InvStd1, gb.GLn1G, gb.GLn1B);
+        // Norm 1 backward adds into the block-input gradient.
+        var dXInFromLn = Norm1Backward(b, lc, dLn1, gb);
         for (int i = 0; i < t; i++)
             for (int c = 0; c < d; c++)
                 dXIn[i][c] += dXInFromLn[i][c];
 
         return dXIn;
     }
+
+    // Norm-2 backward through the block's configured norm kind (RMS reads the
+    // residual X2 out of the cache; LayerNorm uses its hat/invStd caches).
+    private double[][] Norm2Backward(BlockParams b, LayerCache lc, double[][] dy, BlockGrads gb)
+    {
+        if (UsesRms)
+            return RmsNormBackward(dy, lc.X2, b.Ln2G, lc.Rms2Inv, gb.GLn2G);
+        return LayerNormBackward(dy, lc.Ln2Hat, b.Ln2G, lc.InvStd2, gb.GLn2G, gb.GLn2B);
+    }
+
+    // Norm-1 backward through the block's configured norm kind.
+    private double[][] Norm1Backward(BlockParams b, LayerCache lc, double[][] dy, BlockGrads gb)
+    {
+        if (UsesRms)
+            return RmsNormBackward(dy, lc.XIn, b.Ln1G, lc.Rms1Inv, gb.GLn1G);
+        return LayerNormBackward(dy, lc.Ln1Hat, b.Ln1G, lc.InvStd1, gb.GLn1G, gb.GLn1B);
+    }
+
 
     // Adam step on every tensor: divide accumulated grads by batch size,
     // clip the global norm, then let the optimizer do its thing.
@@ -1572,10 +2129,10 @@ public sealed class TransformerLM
         foreach (var gb in g.Blocks)
         {
             Scale(gb.GWq); Scale(gb.GWk); Scale(gb.GWv); Scale(gb.GWo);
-            Scale(gb.GF1); Scale(gb.GF2);
+            Scale(gb.GF1); Scale(gb.GF2); Scale(gb.GF3);
             ScaleV(gb.GLn1G); ScaleV(gb.GLn1B); ScaleV(gb.GBq); ScaleV(gb.GBk);
             ScaleV(gb.GBv); ScaleV(gb.GBo); ScaleV(gb.GLn2G); ScaleV(gb.GLn2B);
-            ScaleV(gb.GBf1); ScaleV(gb.GBf2);
+            ScaleV(gb.GBf1); ScaleV(gb.GBf2); ScaleV(gb.GBf3);
         }
 
         // Global gradient clipping.
@@ -1586,10 +2143,10 @@ public sealed class TransformerLM
         foreach (var gb in g.Blocks)
         {
             Accum(gb.GWq); Accum(gb.GWk); Accum(gb.GWv); Accum(gb.GWo);
-            Accum(gb.GF1); Accum(gb.GF2);
+            Accum(gb.GF1); Accum(gb.GF2); Accum(gb.GF3);
             AccumV(gb.GLn1G); AccumV(gb.GLn1B); AccumV(gb.GBq); AccumV(gb.GBk);
             AccumV(gb.GBv); AccumV(gb.GBo); AccumV(gb.GLn2G); AccumV(gb.GLn2B);
-            AccumV(gb.GBf1); AccumV(gb.GBf2);
+            AccumV(gb.GBf1); AccumV(gb.GBf2); AccumV(gb.GBf3);
         }
         double norm = Math.Sqrt(sq);
         double clip = _cfg.GradClip;
@@ -1602,15 +2159,20 @@ public sealed class TransformerLM
             foreach (var gb in g.Blocks)
             {
                 Mul(gb.GWq); Mul(gb.GWk); Mul(gb.GWv); Mul(gb.GWo);
-                Mul(gb.GF1); Mul(gb.GF2);
+                Mul(gb.GF1); Mul(gb.GF2); Mul(gb.GF3);
                 MulV(gb.GLn1G); MulV(gb.GLn1B); MulV(gb.GBq); MulV(gb.GBk);
                 MulV(gb.GBv); MulV(gb.GBo); MulV(gb.GLn2G); MulV(gb.GLn2B);
-                MulV(gb.GBf1); MulV(gb.GBf2);
+                MulV(gb.GBf1); MulV(gb.GBf2); MulV(gb.GBf3);
             }
         }
 
         _adam.Step("wte", _wte, g.GWte, lr);
-        _adam.Step("wpe", _wpe, g.GWpe, lr);
+        // AdamW: decoupled decay on weight MATRICES only — never embeddings,
+        // norms or biases (embeddings are tied to the output head; decaying
+        // them would fight the head gradients). Empty tensors (dropped biases,
+        // absent position table) skip the step inside the optimizer.
+        double wd = _cfg.WeightDecay;
+        if (!UsesRope) _adam.Step("wpe", _wpe, g.GWpe, lr);
         _adam.StepVec("lnf.g", _lnFG, g.GLnFG, lr);
         _adam.StepVec("lnf.b", _lnFB, g.GLnFB, lr);
         for (int l = 0; l < _blocks.Length; l++)
@@ -1620,20 +2182,22 @@ public sealed class TransformerLM
             string p = $"l{l}.";
             _adam.StepVec(p + "ln1.g", b.Ln1G, gb.GLn1G, lr);
             _adam.StepVec(p + "ln1.b", b.Ln1B, gb.GLn1B, lr);
-            _adam.Step(p + "wq", b.Wq, gb.GWq, lr);
+            _adam.Step(p + "wq", b.Wq, gb.GWq, lr, wd);
             _adam.StepVec(p + "bq", b.Bq, gb.GBq, lr);
-            _adam.Step(p + "wk", b.Wk, gb.GWk, lr);
+            _adam.Step(p + "wk", b.Wk, gb.GWk, lr, wd);
             _adam.StepVec(p + "bk", b.Bk, gb.GBk, lr);
-            _adam.Step(p + "wv", b.Wv, gb.GWv, lr);
+            _adam.Step(p + "wv", b.Wv, gb.GWv, lr, wd);
             _adam.StepVec(p + "bv", b.Bv, gb.GBv, lr);
-            _adam.Step(p + "wo", b.Wo, gb.GWo, lr);
+            _adam.Step(p + "wo", b.Wo, gb.GWo, lr, wd);
             _adam.StepVec(p + "bo", b.Bo, gb.GBo, lr);
             _adam.StepVec(p + "ln2.g", b.Ln2G, gb.GLn2G, lr);
             _adam.StepVec(p + "ln2.b", b.Ln2B, gb.GLn2B, lr);
-            _adam.Step(p + "f1", b.F1, gb.GF1, lr);
+            _adam.Step(p + "f1", b.F1, gb.GF1, lr, wd);
             _adam.StepVec(p + "bf1", b.Bf1, gb.GBf1, lr);
-            _adam.Step(p + "f2", b.F2, gb.GF2, lr);
+            _adam.Step(p + "f2", b.F2, gb.GF2, lr, wd);
             _adam.StepVec(p + "bf2", b.Bf2, gb.GBf2, lr);
+            _adam.Step(p + "f3", b.F3, gb.GF3, lr, wd);
+            _adam.StepVec(p + "bf3", b.Bf3, gb.GBf3, lr);
         }
     }
 
@@ -1710,19 +2274,81 @@ public sealed class TransformerLM
         return dx;
     }
 
-    private static double[][] MatMulAdd(double[][] a, double[][] w, double[] bias)
+    // RMSNorm forward (llama.cpp / Llama convention): y = x / rms(x) ⊙ g with
+    // rms(x) = sqrt(mean(x²) + eps) — no mean centering, no bias. Returns the
+    // output and the per-row 1/rms (the backward pass needs both, plus x which
+    // the cache already holds).
+    private static (double[][] Out, double[] InvRms) RmsNormForward(double[][] x, double[] g)
     {
-        // out[i][r] = bias[r] + sum_c a[i][c] * w[r][c]
+        int t = x.Length, d = x[0].Length;
+        var outY = new double[t][];
+        var inv = new double[t];
+        for (int i = 0; i < t; i++)
+        {
+            double sq = 0;
+            for (int c = 0; c < d; c++) sq += x[i][c] * x[i][c];
+            double invRms = 1.0 / Math.Sqrt(sq / d + 1e-5);
+            inv[i] = invRms;
+            var yrow = new double[d];
+            for (int c = 0; c < d; c++) yrow[c] = x[i][c] * invRms * g[c];
+            outY[i] = yrow;
+        }
+        return (outY, inv);
+    }
+
+    // RMSNorm backward: with xhat = x·invRms, dxhat = dy⊙g —
+    // dG += dy⊙xhat, dx = invRms · (dxhat − xhat · mean(dxhat⊙xhat)).
+    private static double[][] RmsNormBackward(double[][] dy, double[][] x, double[] g,
+        double[] invRms, double[] dG)
+    {
+        int t = dy.Length, d = dy[0].Length;
+        var dx = new double[t][];
+        for (int i = 0; i < t; i++)
+        {
+            double dot = 0;
+            var drow = new double[d];
+            for (int c = 0; c < d; c++)
+            {
+                double xhat = x[i][c] * invRms[i];
+                double dxhat = dy[i][c] * g[c];
+                dG[c] += dy[i][c] * xhat;
+                dot += dxhat * xhat;
+                drow[c] = dxhat;   // reuse as dxhat until the dot is known
+            }
+            dot /= d;
+            for (int c = 0; c < d; c++)
+                drow[c] = invRms[i] * (drow[c] - x[i][c] * invRms[i] * dot);
+            dx[i] = drow;
+        }
+        return dx;
+    }
+
+    private static double Silu(double x)
+    {
+        return x / (1.0 + Math.Exp(-x));
+    }
+
+    private static double SiluGrad(double x)
+    {
+        double s = 1.0 / (1.0 + Math.Exp(-x));
+        return s * (1.0 + x * (1.0 - s));
+    }
+
+    private static double[][] MatMulAdd(double[][] a, double[][] w, double[]? bias)
+    {
+        // out[i][r] = bias[r] + sum_c a[i][c] * w[r][c]  (bias empty/null → none)
         int t = a.Length, outDim = w.Length, inDim = a[0].Length;
+        bool hasBias = bias is { Length: > 0 };
         var outM = new double[t][];
         for (int i = 0; i < t; i++)
         {
             var row = new double[outDim];
+            var arow = a[i];
             for (int r = 0; r < outDim; r++)
             {
-                double sum = bias[r];
+                double sum = hasBias ? bias![r] : 0.0;
                 var wrow = w[r];
-                for (int c = 0; c < inDim; c++) sum += a[i][c] * wrow[c];
+                for (int c = 0; c < inDim; c++) sum += arow[c] * wrow[c];
                 row[r] = sum;
             }
             outM[i] = row;
@@ -2104,8 +2730,8 @@ public sealed class TransformerLM
         Wq = Clone(b.Wq), Wk = Clone(b.Wk), Wv = Clone(b.Wv), Wo = Clone(b.Wo),
         Bq = [.. b.Bq], Bk = [.. b.Bk], Bv = [.. b.Bv], Bo = [.. b.Bo],
         Ln2G = [.. b.Ln2G], Ln2B = [.. b.Ln2B],
-        F1 = Clone(b.F1), F2 = Clone(b.F2),
-        Bf1 = [.. b.Bf1], Bf2 = [.. b.Bf2],
+        F1 = Clone(b.F1), F2 = Clone(b.F2), F3 = Clone(b.F3),
+        Bf1 = [.. b.Bf1], Bf2 = [.. b.Bf2], Bf3 = [.. b.Bf3],
     };
 
     private static void CopyBlock(BlockParams src, BlockParams dst)
@@ -2119,9 +2745,10 @@ public sealed class TransformerLM
         Array.Copy(src.Bo, dst.Bo, dst.Bo.Length);
         Array.Copy(src.Ln2G, dst.Ln2G, dst.Ln2G.Length);
         Array.Copy(src.Ln2B, dst.Ln2B, dst.Ln2B.Length);
-        Copy(src.F1, dst.F1); Copy(src.F2, dst.F2);
+        Copy(src.F1, dst.F1); Copy(src.F2, dst.F2); Copy(src.F3, dst.F3);
         Array.Copy(src.Bf1, dst.Bf1, dst.Bf1.Length);
         Array.Copy(src.Bf2, dst.Bf2, dst.Bf2.Length);
+        Array.Copy(src.Bf3, dst.Bf3, dst.Bf3.Length);
     }
 
     private int t => _cfg.ContextLen;
@@ -2167,6 +2794,20 @@ public sealed class TransformerLM
         public double LearningRate { get; set; }
         /// <summary>Random seed the model was created with.</summary>
         public int Seed { get; set; }
+        /// <summary>Normalization kind (LayerNorm classic / RMSNorm llama-style).</summary>
+        public int Norm { get; set; }
+        /// <summary>Position kind (learned table classic / RoPE llama-style).</summary>
+        public int Position { get; set; }
+        /// <summary>FFN kind (GELU classic / SwiGLU llama-style).</summary>
+        public int Ffn { get; set; }
+        /// <summary>Key/value attention heads for GQA (0 = all heads).</summary>
+        public int KvHeads { get; set; }
+        /// <summary>Whether projection biases exist (false = llama-style).</summary>
+        public bool Biases { get; set; } = true;
+        /// <summary>AdamW decoupled weight decay from the model's config.</summary>
+        public double WeightDecay { get; set; }
+        /// <summary>RoPE frequency base.</summary>
+        public double RopeFreqBase { get; set; } = 10000.0;
         /// <summary>Hard cap on vocabulary size.</summary>
         public int MaxVocab { get; set; }
         /// <summary>Tokenizer mode as an int (word or byte-level).</summary>
@@ -2233,10 +2874,14 @@ public sealed class TransformerLM
         public List<double[]> F1 { get; set; } = [];
         /// <summary>FFN down-projection weights, [Dim][FfnDim].</summary>
         public List<double[]> F2 { get; set; } = [];
+        /// <summary>SwiGlu up-projection weights, [FfnDim][Dim] (absent for Gelu models).</summary>
+        public List<double[]>? F3 { get; set; }
         /// <summary>FFN up-projection bias.</summary>
         public double[] Bf1 { get; set; } = [];
         /// <summary>FFN down-projection bias.</summary>
         public double[] Bf2 { get; set; } = [];
+        /// <summary>SwiGlu up-projection bias (absent for Gelu models or dropped biases).</summary>
+        public double[]? Bf3 { get; set; }
     }
 
     private static double Round6(double x) => Math.Round(x, 6);
@@ -2277,6 +2922,12 @@ public sealed class TransformerLM
                 Seed = dto.Seed, MaxVocab = dto.MaxVocab,
                 Tokenizer = (ModelTokenizer)Math.Max(0, dto.Tokenizer),
                 ByteTokenizer = ByteTokenizerFromMerges(dto.ByteMerges),
+                Norm = (NormKind)Math.Max(0, dto.Norm),
+                Position = (PositionKind)Math.Max(0, dto.Position),
+                Ffn = (FfnKind)Math.Max(0, dto.Ffn),
+                KvHeads = dto.KvHeads, Biases = dto.Biases,
+                WeightDecay = dto.WeightDecay,
+                RopeFreqBase = dto.RopeFreqBase > 0 ? dto.RopeFreqBase : 10000.0,
             };
         }
         catch (JsonException)
@@ -2363,7 +3014,7 @@ public sealed class TransformerLM
                     applied++;
                     continue;
                 }
-                if (name == "cognify.transformer.wpe" && matrix is not null)
+                if (name == "cognify.transformer.wpe" && matrix is not null && !UsesRope)
                 {
                     if (matrix.Length != ctxLen) continue;
                     bool ok = matrix.All(r => r.Length == d);
@@ -2394,12 +3045,14 @@ public sealed class TransformerLM
                     case "attn.wo": if (Ok(b.Wo, matrix)) { Copy(matrix!, b.Wo); applied++; } break;
                     case "ffn.w1": if (Ok(b.F1, matrix)) { Copy(matrix!, b.F1); applied++; } break;
                     case "ffn.w2": if (Ok(b.F2, matrix)) { Copy(matrix!, b.F2); applied++; } break;
+                    case "ffn.w3": if (Ok(b.F3, matrix)) { Copy(matrix!, b.F3); applied++; } break;
                     case "attn.bq": if (VecOk(b.Bq, vector)) { Array.Copy(vector!, b.Bq, d); applied++; } break;
                     case "attn.bk": if (VecOk(b.Bk, vector)) { Array.Copy(vector!, b.Bk, d); applied++; } break;
                     case "attn.bv": if (VecOk(b.Bv, vector)) { Array.Copy(vector!, b.Bv, d); applied++; } break;
                     case "attn.bo": if (VecOk(b.Bo, vector)) { Array.Copy(vector!, b.Bo, d); applied++; } break;
                     case "ffn.b1": if (VecOk(b.Bf1, vector)) { Array.Copy(vector!, b.Bf1, f); applied++; } break;
                     case "ffn.b2": if (VecOk(b.Bf2, vector)) { Array.Copy(vector!, b.Bf2, d); applied++; } break;
+                    case "ffn.b3": if (VecOk(b.Bf3, vector)) { Array.Copy(vector!, b.Bf3, b.Bf3.Length); applied++; } break;
                     case "ln1.g": if (VecOk(b.Ln1G, vector)) { Array.Copy(vector!, b.Ln1G, d); applied++; } break;
                     case "ln1.b": if (VecOk(b.Ln1B, vector)) { Array.Copy(vector!, b.Ln1B, d); applied++; } break;
                     case "ln2.g": if (VecOk(b.Ln2G, vector)) { Array.Copy(vector!, b.Ln2G, d); applied++; } break;
@@ -2492,6 +3145,9 @@ public sealed class TransformerLM
                 Dropout = _cfg.Dropout, LearningRate = _cfg.LearningRate,
                 Seed = _cfg.Seed, MaxVocab = _cfg.MaxVocab,
                 Tokenizer = (int)_cfg.Tokenizer,
+                Norm = (int)_cfg.Norm, Position = (int)_cfg.Position, Ffn = (int)_cfg.Ffn,
+                KvHeads = _cfg.KvHeads, Biases = _cfg.Biases,
+                WeightDecay = _cfg.WeightDecay, RopeFreqBase = _cfg.RopeFreqBase,
                 ByteMerges = _cfg.Tokenizer == ModelTokenizer.ByteLevel
                     ? [.. _bpe.Merges.Select(pair => new List<string>
                         { _bpe.PieceText(pair.Left), _bpe.PieceText(pair.Right) })]
@@ -2507,7 +3163,9 @@ public sealed class TransformerLM
                     Bq = RV(b.Bq), Bk = RV(b.Bk), Bv = RV(b.Bv), Bo = RV(b.Bo),
                     Ln2G = RV(b.Ln2G), Ln2B = RV(b.Ln2B),
                     F1 = R(b.F1).ToList(), F2 = R(b.F2).ToList(),
+                    F3 = b.F3.Length > 0 ? R(b.F3).ToList() : null,
                     Bf1 = RV(b.Bf1), Bf2 = RV(b.Bf2),
+                    Bf3 = b.Bf3.Length > 0 ? RV(b.Bf3) : null,
                 }).ToList(),
                 LnFG = RV(_lnFG),
                 LnFB = RV(_lnFB),
@@ -2537,7 +3195,10 @@ public sealed class TransformerLM
                 return false;
             if (dto.Dim != _cfg.Dim || dto.Heads != _cfg.Heads || dto.Layers != _cfg.Layers ||
                 (dto.Loop == 0 ? 1 : dto.Loop) != _cfg.Loop || dto.ContextLen != _cfg.ContextLen ||
-                dto.Tokenizer != (int)_cfg.Tokenizer)
+                dto.Tokenizer != (int)_cfg.Tokenizer ||
+                dto.Norm != (int)_cfg.Norm || dto.Position != (int)_cfg.Position ||
+                dto.Ffn != (int)_cfg.Ffn || dto.KvHeads != _cfg.KvHeads ||
+                dto.Biases != _cfg.Biases)
                 return false;
 
             lock (_gate)
@@ -2557,7 +3218,9 @@ public sealed class TransformerLM
                     Bq = UV(b.Bq), Bk = UV(b.Bk), Bv = UV(b.Bv), Bo = UV(b.Bo),
                     Ln2G = UV(b.Ln2G), Ln2B = UV(b.Ln2B),
                     F1 = U(b.F1.ToArray()), F2 = U(b.F2.ToArray()),
+                    F3 = b.F3 is { Count: > 0 } ? U(b.F3.ToArray()) : [],
                     Bf1 = UV(b.Bf1), Bf2 = UV(b.Bf2),
+                    Bf3 = b.Bf3 is { Length: > 0 } ? UV(b.Bf3) : [],
                 }).ToArray();
                 _lnFG = UV(dto.LnFG ?? Ones(_cfg.Dim));
                 _lnFB = UV(dto.LnFB ?? Zeros(_cfg.Dim));
@@ -2622,8 +3285,10 @@ public sealed class TransformerLM
                 list.Add((p + "ln2.b", [], b.Ln2B));
                 list.Add((p + "ffn.w1", b.F1, []));
                 list.Add((p + "ffn.w2", b.F2, []));
+                list.Add((p + "ffn.w3", b.F3, []));
                 list.Add((p + "ffn.b1", [], b.Bf1));
                 list.Add((p + "ffn.b2", [], b.Bf2));
+                list.Add((p + "ffn.b3", [], b.Bf3));
             }
             list.Add(("cognify.transformer.lnf.g", [], _lnFG));
             list.Add(("cognify.transformer.lnf.b", [], _lnFB));

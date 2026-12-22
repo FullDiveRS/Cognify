@@ -25,6 +25,25 @@ public sealed class TransformerTrainOptions
     /// <summary>The learning rate is multiplied by this after every epoch (1.0 = constant).</summary>
     public double Decay { get; init; } = 1.0;
 
+    /// <summary>
+    /// Linear warmup: the learning rate ramps from 1/WarmupEpochs of the base
+    /// rate up to the full base rate over the first N epochs (0 = no warmup).
+    /// Adam steps on a fresh model are noisy — warmup keeps the first updates
+    /// small while the moments settle, which is most of the value of a schedule
+    /// on a tiny run.
+    /// </summary>
+    public int WarmupEpochs { get; init; } = 0;
+
+    /// <summary>
+    /// Cosine decay target as a FRACTION of the base learning rate (1.0 = off,
+    /// keep the per-epoch <see cref="Decay"/> path; e.g. 0.1 decays the rate
+    /// along half a cosine from the base down to 10% of it across the run —
+    /// the modern Llama-family schedule, smoother than multiplicative decay and
+    /// better per epoch on small data). Applied after warmup; combined with
+    /// <see cref="Decay"/>=1.
+    /// </summary>
+    public double CosineMinFraction { get; init; } = 1.0;
+
     /// <summary>An epoch counts as progress when the monitored loss improves by at least this much (nats/token).</summary>
     public double MinDelta { get; init; } = 0.0;
 
@@ -77,6 +96,66 @@ public sealed class TransformerTrainOptions
     /// dialogues, so this adds nothing for them.
     /// </summary>
     public int BoundaryWindowCopies { get; init; } = 2;
+
+    /// <summary>
+    /// EXTRA window copies for the THINK-CLOSE decision
+    /// (<c>&lt;/think&gt;</c> → the answer's first word) on top of
+    /// <see cref="BoundaryWindowCopies"/>. This is the transition a tiny
+    /// model most often gets wrong — the rambling failure mode is the
+    /// answer position sampling thought-pool words instead of the answer —
+    /// so a chat-trained run should overweight it (2–4 extra copies).
+    /// Default 0 (plain corpora and non-chat runs are unaffected).
+    /// </summary>
+    public int ThinkCloseCopies { get; init; } = 0;
+
+    /// <summary>
+    /// EXTRA window copies for the ANSWER-CLOSE decision (the answer's last
+    /// token → <c>&lt;eos&gt;</c>) — teaching the model to STOP after the
+    /// answer. Without it the served model keeps generating past a perfectly
+    /// good reply ("hello there mira with goodbye…"). Default 0.
+    /// </summary>
+    public int AnswerCloseCopies { get; init; } = 0;
+
+    /// <summary>
+    /// Data augmentation: for every plain sentence in the training buffer,
+    /// this many AUGMENTED variants also join the stream (0 = off, the
+    /// default). Each copy applies one method from
+    /// <see cref="Cognify.Learning.CorpusAugmenter"/> — synonym replacement
+    /// (through <see cref="Synonyms"/>), noise injection (typos, dropped or
+    /// duplicated characters, word dropout) or span masking (a word becomes
+    /// <c>&lt;unk&gt;</c>, a denoising target). Dialogue fragments (the
+    /// trained chat arcs) are never augmented — their token layout is
+    /// deployment-exact.
+    /// </summary>
+    public int AugmentationCopies { get; init; } = 0;
+
+    /// <summary>
+    /// The synonym table the augmentation's replacement method draws from
+    /// (word → synonym, e.g. "hi" → "hello"). Fed automatically from the
+    /// mind's <c>#synonym a = b</c> corpus directives; pass your own to
+    /// override. Pairs are applied in BOTH directions.
+    /// </summary>
+    public IReadOnlyDictionary<string, string>? Synonyms { get; init; }
+
+    /// <summary>
+    /// Label smoothing ε for the training loss (0 = off, the default): the
+    /// one-hot target becomes (1−ε)·one-hot + ε/vocab, which stops a tiny
+    /// model from driving confidence to 1 on few-shot tokens and improves
+    /// the eos/answer CALIBRATION the chat protocol depends on. Validation
+    /// always scores the true cross-entropy, never the smoothed loss.
+    /// </summary>
+    public double LabelSmoothing { get; init; } = 0.0;
+
+    /// <summary>
+    /// EXTRA window copies for every window containing a RECENTLY-TAUGHT
+    /// word (a word added to the vocabulary since the last training run —
+    /// by <c>#vocab</c>, <c>#synonym</c> or dialogue observation). This is
+    /// the fast-word-learning lever: a tiny corpus teaches a word once, and
+    /// without focus copies its windows are a rounding error of the epoch
+    /// sample. 2–4 copies give the new word's embedding dedicated gradient
+    /// steps. Default 0.
+    /// </summary>
+    public int FocusNewWordCopies { get; init; } = 0;
 
     /// <summary>Fired after each epoch: (epoch, epochs planned, loss). The
     /// loss is the training-pass mean; the report's

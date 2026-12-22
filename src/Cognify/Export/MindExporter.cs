@@ -29,6 +29,16 @@ public sealed class ExportOptions
     public int VocabSize { get; set; } = 4096;
 
     /// <summary>
+    /// Llama.cpp GGUF export only: OMIT the <c>output.weight</c> tensor and
+    /// let llama.cpp reuse <c>token_embd.weight</c> as the head — a TRUE tied
+    /// embedding. The FinoNext transformer trains tied (the token embeddings
+    /// ARE the output projection), so the untied export just materializes the
+    /// same numbers twice: this shrinks the GGUF by vocab × dim × 4 bytes and
+    /// llama.cpp computes identical logits. Default true for the llama arch.
+    /// </summary>
+    public bool TiedHead { get; set; } = true;
+
+    /// <summary>
     /// Export mode that USES an existing tokenizer file instead of rebuilding
     /// the vocabulary from the corpus: the bundle ships the exact tokenizer the
     /// model was trained with. Accepts a byte-BPE tokenizer file

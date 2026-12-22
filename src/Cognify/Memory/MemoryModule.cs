@@ -18,6 +18,7 @@ public sealed class MemoryModule : CognitiveModuleBase
     private readonly object _gate = new();
     private readonly Queue<MemoryRecord> _shortTerm = new();
     private readonly List<MemoryRecord> _longTerm = new();
+    private readonly List<MemoryRecord> _archived = new();   // FEATURE 3: demoted, not deleted
     private readonly List<MemoryRecord> _episodes = new();
 
     internal MemoryModule(MemoryOptions options) => _options = options;
@@ -30,6 +31,9 @@ public sealed class MemoryModule : CognitiveModuleBase
 
     /// <summary>The associative concept network used for spreading-activation recall.</summary>
     public AssociativeNetwork Associations { get; } = new();
+
+    /// <summary>FEATURE 52 — keyword index over stored memories.</summary>
+    public TopicIndex Topics { get; } = new();
 
     /// <summary>Number of memories per store.</summary>
     public (int ShortTerm, int LongTerm, int Episodic) Counts
@@ -65,6 +69,8 @@ public sealed class MemoryModule : CognitiveModuleBase
         }
 
         var record = new MemoryRecord(content, kind, importance, emotionType, emotionIntensity, source);
+record.Tags = RecallRanker.ExtractTags(content, record.CreatedAt);
+Topics.Update(record);
         lock (_gate)
         {
             if (emotionIntensity >= 0.45 && record.Importance < 0.7)
@@ -137,6 +143,23 @@ public sealed class MemoryModule : CognitiveModuleBase
     /// them vivid). Pass <paramref name="selfText"/> to exclude near-duplicates
     /// of what is being perceived right now (the present is not a memory).
     /// </summary>
+    /// <summary>
+    /// FEATURE 54 — re-encounter reinforcement: the same content again
+    /// raises importance and strength instead of stacking a copy.
+    /// </summary>
+    public bool Reinforce(string content, double delta = 0.1)
+    {
+        lock (_gate)
+        {
+            var existing = FindNearDuplicate(content);
+            if (existing is null) return false;
+            existing.Importance = Math.Clamp(existing.Importance + delta, 0, 1);
+            existing.Strength = Math.Clamp(existing.Strength + 0.1, 0, 1);
+            Topics.Update(existing);
+            return true;
+        }
+    }
+
     public IReadOnlyList<MemoryRecord> Recall(string query, int max = 3, string? selfText = null)
     {
         var now = DateTimeOffset.UtcNow;
@@ -146,7 +169,7 @@ public sealed class MemoryModule : CognitiveModuleBase
         List<(MemoryRecord Record, double Score)> scored = new();
         lock (_gate)
         {
-            var pool = _shortTerm.Concat(_longTerm).Concat(_episodes);
+            var pool = _shortTerm.Concat(_longTerm).Concat(_episodes).Concat(_archived); // archived memories can resurface on a strong match
             foreach (var record in pool)
             {
                 // Self-echo guard: a record that merely restates the current
@@ -279,13 +302,66 @@ public sealed class MemoryModule : CognitiveModuleBase
             source: context.Stimulus.Kind.ToString().ToLowerInvariant());
     }
 
+    /// <summary>
+    /// FEATURE 3 — deliberate forgetting: demotes the weakest records
+    /// (below <paramref name="strengthFloor"/>, flashbulbs protected) from
+    /// the active pools into an archive. Not deletion: <see cref="Recall"/>
+    /// can still raise an archived memory on a STRONG match, so the past is
+    /// shelved, not burned. Returns what was archived.
+    /// </summary>
+    public IReadOnlyList<MemoryRecord> ArchiveWeakest(int maxCount, double importanceFloor = 0.35)
+    {
+        var archived = new List<MemoryRecord>();
+        lock (_gate)
+        {
+            // The floor runs on IMPORTANCE (the operator's tag, which never
+            // decays) — fresh low-value memories archive even though their
+            // strength is still high; flashbulbs are protected either way.
+            var weak = _longTerm.Concat(_episodes)
+                .Where(m => !m.IsFlashbulb && m.Importance < importanceFloor)
+                .OrderBy(m => m.Importance)
+                .ThenBy(m => m.Strength)
+                .OrderBy(m => m.Strength)
+                .ThenBy(m => m.CreatedAt)
+                .Take(Math.Max(0, maxCount))
+                .ToList();
+            foreach (var m in weak)
+            {
+                if (!_longTerm.Remove(m)) _episodes.Remove(m);
+                _archived.Add(m);
+                archived.Add(m);
+            }
+        }
+        return archived;
+    }
+
+    /// <summary>How many memories sit in the archive.</summary>
+    public int ArchivedCount { get { lock (_gate) return _archived.Count; } }
+
+    /// <summary>Raw transcripts (short-term + episodic + long-term entries
+    /// that are not themselves consolidation output) — the pool the
+    /// consolidator distills semantic facts from. High-importance stimuli
+    /// are auto-promoted to LongTerm at store time; they are still raw
+    /// experience and belong in the pool.</summary>
+    public IReadOnlyList<MemoryRecord> RecentTranscripts(int max = 20)
+    {
+        lock (_gate)
+        {
+            return _shortTerm.Concat(_episodes)
+                .Concat(_longTerm.Where(m => m.Source != "consolidation"))
+                .OrderBy(m => m.CreatedAt)
+                .Take(Math.Max(0, max))
+                .ToList();
+        }
+    }
+
     /// <inheritdoc />
     public override void Tick()
     {
         lock (_gate)
         {
-            foreach (var m in _longTerm) m.Decay(_options.DecayRate);
-            foreach (var m in _episodes) m.Decay(_options.DecayRate * 0.5);
+            foreach (var m in _longTerm) m.Decay(RecallRanker.SpacedDecay(_options.DecayRate, m.RecallCount));
+            foreach (var m in _episodes) m.Decay(RecallRanker.SpacedDecay(_options.DecayRate * 0.5, m.RecallCount));
 
             // Forget memories that faded completely (unless flashbulb).
             _longTerm.RemoveAll(m => !m.IsFlashbulb && m.Strength <= 0.06);

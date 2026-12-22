@@ -48,12 +48,21 @@ public static class EffortTrainingLines
     /// <summary>Question→answer pairs the effort arcs are built from. Words
     /// come from the workshop chat corpus, so the answers are always inside a
     /// chat-trained vocabulary; answers stay ≤ 5 words so the arc fits a
-    /// small training window whole.</summary>
+    /// small training window whole. The GREETING prompts (from "hey how's it
+    /// going" on) teach conversational openings the way people actually open
+    /// a chat — the exact exchanges a corpus-trained mind must handle
+    /// crisply — with answers short enough that even the longest effort arc
+    /// stays inside a 24-token window.</summary>
     public static IReadOnlyList<(string User, string Answer)> ArcPrompts { get; } =
         new[]
         {
             ("hello", "hello there"),
+            ("hi there", "hi, how can i help"),
+            ("hey how's it going", "pretty great, ready for the day"),
+            ("how are you", "i am doing well, thanks"),
+            ("what is up", "not much, what is next"),
             ("good morning", "good morning"),
+            ("good evening", "good evening to you too"),
             ("who is mira", "mira is a baker"),
             ("what does honey mean", "honey is sweet"),
             ("what is two plus two", "two plus two is four"),
@@ -108,6 +117,16 @@ public static class EffortTrainingLines
                 // phrase, sometimes the think-close marker), which reads as
                 // "keep talking" to a tiny model and it never closes.
                 arcs.Add(new Arc(user, ThoughtPool[0], answer, null));
+
+                // Instant-close arc: thinking ENABLED (the template opens
+                // <think>) but the thought is EMPTY — the model closes it
+                // immediately and answers. This is the other half of the
+                // thinking DECISION: easy turns do not pad the think block
+                // with pool phrases, they close it right away. (Every other
+                // prompt gets one; the effort arcs still teach long
+                // deliberation when the cue asks for it.)
+                if (p % 2 == 0)
+                    arcs.Add(new Arc(user, "", answer, null));
 
                 // One arc per effort rung: level i speaks the FIRST (i+1)
                 // pool phrases in fixed order — higher effort means visibly

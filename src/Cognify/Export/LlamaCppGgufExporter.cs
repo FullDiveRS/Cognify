@@ -112,8 +112,36 @@ public static class LlamaCppGgufExporter
         int physicalLayers = layers * loop;   // Loop Transformer: unrolled for llama.cpp
         int heads = cfg.Heads;
 
+        // The exported GGUF must match a graph llama.cpp actually has. The
+        // classic knobs (LayerNorm + learned positions + GELU + biases + full
+        // MHA) export as the stock gpt2 architecture; the llama-family knobs
+        // (RMSNorm + RoPE + SwiGLU + no biases, with optional grouped-query
+        // attention) export as the stock llama architecture. Anything between
+        // the two has no graph to run on — refuse rather than write weights
+        // that would compute a different model than the one trained.
+        bool llamaArch = cfg.Norm == Cognify.Learning.NormKind.RmsNorm
+            && cfg.Position == Cognify.Learning.PositionKind.Rope
+            && cfg.Ffn == Cognify.Learning.FfnKind.SwiGlu
+            && !cfg.Biases;
+        // The FinoNext transformer trains a TIED head (the token-embedding
+        // table IS the output projection), so by default the export omits
+        // output.weight and llama.cpp reuses token_embd — identical logits,
+        // smaller file. TiedHead=false writes the explicit (redundant) copy.
+        bool tiedHead = options.TiedHead;
+        bool gpt2Arch = cfg.Norm == Cognify.Learning.NormKind.LayerNorm
+            && cfg.Position == Cognify.Learning.PositionKind.Learned
+            && cfg.Ffn == Cognify.Learning.FfnKind.Gelu
+            && cfg.Biases
+            && cfg.EffectiveKvHeads == heads;
+        if (!llamaArch && !gpt2Arch)
+            throw new NotSupportedException(
+                "This model's architecture knobs (norm/position/ffn/biases/KvHeads) match neither the " +
+                "exportable gpt2 recipe (LayerNorm, learned positions, GELU, biases, full MHA) nor the " +
+                "exportable llama recipe (RMSNorm, RoPE, SwiGLU, no biases). No llama.cpp graph can run " +
+                "a half-way architecture — adjust the config before exporting.");
+
         var wte = tensors[$"{Prefix}wte"];                       // [V][D]
-        var wpe = tensors[$"{Prefix}wpe"];                       // [C][D]
+        var wpe = llamaArch ? null : tensors[$"{Prefix}wpe"];    // [C][D] (no position table on RoPE models)
         int ffn = (int)tensors[$"{Prefix}l0.ffn.w1"].Shape[0];   // F1 rows = FFN width
 
         // Word-tokenizer minds: llama.cpp's GPT-2 BPE distinguishes the
@@ -247,15 +275,21 @@ public static class LlamaCppGgufExporter
                 outputData.Add(scale * row[c]);
         }
 
-        // Context extension (opt-in): the transformer trained with learned
-        // absolute position embeddings for cfg.ContextLen tokens, so that
-        // window is baked into the weights. A longer GGUF window is possible
-        // by linearly interpolating (pi-style) the trained rows onto the
-        // requested range — llama.cpp then accepts -c up to the new length.
-        int context = (int)wpe.Shape[0];
-        float[] wpeData = wpe.Data;
-        long[] wpeShape = wpe.Shape;
-        if (options.LlamaCppContextLength is int wanted && wanted != context)
+        // Context extension (opt-in). gpt2 models trained with learned
+        // absolute position embeddings for cfg.ContextLen tokens — a longer
+        // GGUF window is possible by keeping the trained rows VERBATIM and
+        // flat-extending beyond them (naive pi-style rescaling once put every
+        // serving position at source ~0.0x and destroyed token order).
+        // llama-family models carry no position table at all (RoPE rotates
+        // positions natively) — any GGUF window ≥ the trained context works,
+        // so the requested length is simply declared.
+        int trainedContext = cfg.ContextLen;
+        int context = llamaArch
+            ? Math.Max(trainedContext, options.LlamaCppContextLength ?? trainedContext)
+            : (int)wpe!.Shape[0];
+        float[] wpeData = llamaArch ? [] : wpe!.Data;
+        long[] wpeShape = llamaArch ? [] : wpe!.Shape;
+        if (!llamaArch && options.LlamaCppContextLength is int wanted && wanted != context)
         {
             if (wanted < context)
                 throw new ArgumentOutOfRangeException(nameof(options),
@@ -275,7 +309,6 @@ public static class LlamaCppGgufExporter
         }
 
         string name = MindExporter.Sanitize(options.ModelName ?? mind.Name);
-        writer.AddString("general.architecture", "gpt2");
         writer.AddString("general.name", name);
         writer.AddString("general.description", options.Description ??
             $"Cognify mind '{mind.Name}' neural language model, exported for llama.cpp");
@@ -284,12 +317,36 @@ public static class LlamaCppGgufExporter
         writer.AddUInt32("general.quantization_version", 2);
         writer.AddString("general.license", "mit");
 
-        writer.AddUInt32("gpt2.context_length", (uint)context);
-        writer.AddUInt32("gpt2.embedding_length", (uint)dim);
-        writer.AddUInt32("gpt2.block_count", (uint)physicalLayers);
-        writer.AddUInt32("gpt2.feed_forward_length", (uint)ffn);
-        writer.AddUInt32("gpt2.attention.head_count", (uint)heads);
-        writer.AddFloat32("gpt2.attention.layer_norm_epsilon", 1e-5f);
+        int headDim = dim / heads;
+        if (llamaArch)
+        {
+            // The stock llama graph: RMSNorm + RoPE + SwiGLU + GQA — exactly
+            // the sub-layers the config trained. No bias tensors exist in the
+            // llama graph; RoPE metadata replaces the position-embedding
+            // table entirely.
+            writer.AddString("general.architecture", "llama");
+            writer.AddUInt32("llama.context_length", (uint)context);
+            writer.AddUInt32("llama.embedding_length", (uint)dim);
+            writer.AddUInt32("llama.block_count", (uint)physicalLayers);
+            writer.AddUInt32("llama.feed_forward_length", (uint)ffn);
+            writer.AddUInt32("llama.attention.head_count", (uint)heads);
+            writer.AddUInt32("llama.attention.head_count_kv", (uint)cfg.EffectiveKvHeads);
+            writer.AddUInt32("llama.attention.key_length", (uint)headDim);
+            writer.AddUInt32("llama.attention.value_length", (uint)headDim);
+            writer.AddFloat32("llama.attention.layer_norm_rms_epsilon", 1e-5f);
+            writer.AddFloat32("llama.rope.freq_base", (float)cfg.RopeFreqBase);
+            writer.AddUInt32("llama.rope.dimension_count", (uint)headDim);
+        }
+        else
+        {
+            writer.AddString("general.architecture", "gpt2");
+            writer.AddUInt32("gpt2.context_length", (uint)context);
+            writer.AddUInt32("gpt2.embedding_length", (uint)dim);
+            writer.AddUInt32("gpt2.block_count", (uint)physicalLayers);
+            writer.AddUInt32("gpt2.feed_forward_length", (uint)ffn);
+            writer.AddUInt32("gpt2.attention.head_count", (uint)heads);
+            writer.AddFloat32("gpt2.attention.layer_norm_epsilon", 1e-5f);
+        }
 
         WriteTokenizer(writer, exportPieces, learnedMerges);
 
@@ -337,38 +394,75 @@ public static class LlamaCppGgufExporter
         writer.AddUInt32("cognify.transformer.layers", (uint)layers);
         writer.AddUInt32("cognify.transformer.loop", (uint)loop);
 
-        Add(new TensorSpec("token_embd.weight", wteData, wteShape));      // [V][D] input embeddings; word-mode exports duplicate rows for the bare spellings
-        Add(new TensorSpec("output.weight", outputData.ToArray(), pieces.Count, embDim));   // [V][D] untied head: trained logits on the Ġ forms (see above)
-        Add(new TensorSpec("position_embd.weight", wpeData, wpeShape));   // [C][D], interpolated when requested
-
-        for (int l = 0; l < physicalLayers; l++)
+        if (llamaArch)
         {
-            // Unroll: physical layer l carries the weights of logical block
-            // (l % layers) — every application of the looped stack becomes
-            // its own block in the GGUF.
-            string p = $"{Prefix}l{l % layers}.";
-            Add(new TensorSpec($"blk.{l}.attn_norm.weight", tensors[$"{p}ln1.g"].Data, dim));
-            Add(new TensorSpec($"blk.{l}.attn_norm.bias", tensors[$"{p}ln1.b"].Data, dim));
-            Add(FuseQkv($"blk.{l}.attn_qkv.weight",
-                tensors[$"{p}attn.wq"], tensors[$"{p}attn.wk"], tensors[$"{p}attn.wv"]));
-            Add(FuseQkvBias($"blk.{l}.attn_qkv.bias",
-                tensors[$"{p}attn.bq"], tensors[$"{p}attn.bk"], tensors[$"{p}attn.bv"]));
-            Add(new TensorSpec($"blk.{l}.attn_output.weight", tensors[$"{p}attn.wo"].Data,
-                tensors[$"{p}attn.wo"].Shape));
-            Add(new TensorSpec($"blk.{l}.attn_output.bias", tensors[$"{p}attn.bo"].Data,
-                tensors[$"{p}attn.bo"].Shape));
-            Add(new TensorSpec($"blk.{l}.ffn_norm.weight", tensors[$"{p}ln2.g"].Data, dim));
-            Add(new TensorSpec($"blk.{l}.ffn_norm.bias", tensors[$"{p}ln2.b"].Data, dim));
-            Add(new TensorSpec($"blk.{l}.ffn_up.weight", tensors[$"{p}ffn.w1"].Data,
-                tensors[$"{p}ffn.w1"].Shape));                    // [ff, dim]
-            Add(new TensorSpec($"blk.{l}.ffn_up.bias", tensors[$"{p}ffn.b1"].Data, ffn));
-            Add(new TensorSpec($"blk.{l}.ffn_down.weight", tensors[$"{p}ffn.w2"].Data,
-                tensors[$"{p}ffn.w2"].Shape));                    // [dim, ff]
-            Add(new TensorSpec($"blk.{l}.ffn_down.bias", tensors[$"{p}ffn.b2"].Data, dim));
+            // llama-family tensors: names and shapes exactly what llama.cpp's
+            // llama loader expects. Matrices stay in the trained [out][in]
+            // row-major layout — the GGUF ne order (in-dim fastest) reads the
+            // same bytes, so no transpose is written.
+            Add(new TensorSpec("token_embd.weight", wteData, wteShape));
+            // The trained head is the token-embedding table itself (tied);
+            // with TiedHead (default) llama.cpp reuses token_embd as the head
+            // and we skip the redundant copy.
+            if (!tiedHead)
+                Add(new TensorSpec("output.weight", outputData.ToArray(), pieces.Count, embDim));
+            for (int l = 0; l < physicalLayers; l++)
+            {
+                string p = $"{Prefix}l{l % layers}.";
+                Add(new TensorSpec($"blk.{l}.attn_norm.weight", tensors[$"{p}ln1.g"].Data, dim));
+                Add(new TensorSpec($"blk.{l}.attn_q.weight", tensors[$"{p}attn.wq"].Data,
+                    tensors[$"{p}attn.wq"].Shape));                // [dim, dim]
+                Add(new TensorSpec($"blk.{l}.attn_k.weight", tensors[$"{p}attn.wk"].Data,
+                    tensors[$"{p}attn.wk"].Shape));                // [kv*headDim, dim]
+                Add(new TensorSpec($"blk.{l}.attn_v.weight", tensors[$"{p}attn.wv"].Data,
+                    tensors[$"{p}attn.wv"].Shape));
+                Add(new TensorSpec($"blk.{l}.attn_output.weight", tensors[$"{p}attn.wo"].Data,
+                    tensors[$"{p}attn.wo"].Shape));
+                Add(new TensorSpec($"blk.{l}.ffn_norm.weight", tensors[$"{p}ln2.g"].Data, dim));
+                Add(new TensorSpec($"blk.{l}.ffn_gate.weight", tensors[$"{p}ffn.w1"].Data,
+                    tensors[$"{p}ffn.w1"].Shape));                 // [ff, dim]
+                Add(new TensorSpec($"blk.{l}.ffn_up.weight", tensors[$"{p}ffn.w3"].Data,
+                    tensors[$"{p}ffn.w3"].Shape));                 // [ff, dim]
+                Add(new TensorSpec($"blk.{l}.ffn_down.weight", tensors[$"{p}ffn.w2"].Data,
+                    tensors[$"{p}ffn.w2"].Shape));                 // [dim, ff]
+            }
+            Add(new TensorSpec("output_norm.weight", tensors[$"{Prefix}lnf.g"].Data, dim));
         }
+        else
+        {
+            Add(new TensorSpec("token_embd.weight", wteData, wteShape));      // [V][D] input embeddings; word-mode exports duplicate rows for the bare spellings
+            Add(new TensorSpec("output.weight", outputData.ToArray(), pieces.Count, embDim));   // [V][D] untied head: trained logits on the Ġ forms (see above)
+            Add(new TensorSpec("position_embd.weight", wpeData, wpeShape));   // [C][D], interpolated when requested
 
-        Add(new TensorSpec("output_norm.weight", tensors[$"{Prefix}lnf.g"].Data, dim));
-        Add(new TensorSpec("output_norm.bias", tensors[$"{Prefix}lnf.b"].Data, dim));
+            for (int l = 0; l < physicalLayers; l++)
+            {
+                // Unroll: physical layer l carries the weights of logical block
+                // (l % layers) — every application of the looped stack becomes
+                // its own block in the GGUF.
+                string p = $"{Prefix}l{l % layers}.";
+                Add(new TensorSpec($"blk.{l}.attn_norm.weight", tensors[$"{p}ln1.g"].Data, dim));
+                Add(new TensorSpec($"blk.{l}.attn_norm.bias", tensors[$"{p}ln1.b"].Data, dim));
+                Add(FuseQkv($"blk.{l}.attn_qkv.weight",
+                    tensors[$"{p}attn.wq"], tensors[$"{p}attn.wk"], tensors[$"{p}attn.wv"]));
+                Add(FuseQkvBias($"blk.{l}.attn_qkv.bias",
+                    tensors[$"{p}attn.bq"], tensors[$"{p}attn.bk"], tensors[$"{p}attn.bv"]));
+                Add(new TensorSpec($"blk.{l}.attn_output.weight", tensors[$"{p}attn.wo"].Data,
+                    tensors[$"{p}attn.wo"].Shape));
+                Add(new TensorSpec($"blk.{l}.attn_output.bias", tensors[$"{p}attn.bo"].Data,
+                    tensors[$"{p}attn.bo"].Shape));
+                Add(new TensorSpec($"blk.{l}.ffn_norm.weight", tensors[$"{p}ln2.g"].Data, dim));
+                Add(new TensorSpec($"blk.{l}.ffn_norm.bias", tensors[$"{p}ln2.b"].Data, dim));
+                Add(new TensorSpec($"blk.{l}.ffn_up.weight", tensors[$"{p}ffn.w1"].Data,
+                    tensors[$"{p}ffn.w1"].Shape));                    // [ff, dim]
+                Add(new TensorSpec($"blk.{l}.ffn_up.bias", tensors[$"{p}ffn.b1"].Data, ffn));
+                Add(new TensorSpec($"blk.{l}.ffn_down.weight", tensors[$"{p}ffn.w2"].Data,
+                    tensors[$"{p}ffn.w2"].Shape));                    // [dim, ff]
+                Add(new TensorSpec($"blk.{l}.ffn_down.bias", tensors[$"{p}ffn.b2"].Data, dim));
+            }
+
+            Add(new TensorSpec("output_norm.weight", tensors[$"{Prefix}lnf.g"].Data, dim));
+            Add(new TensorSpec("output_norm.bias", tensors[$"{Prefix}lnf.b"].Data, dim));
+        }
 
         string fullPath = MindExporter.ResolveOutputFile(path,
             MindExporter.Sanitize(options.ModelName ?? mind.Name) + "-llamacpp", ".gguf");
@@ -400,9 +494,15 @@ public static class LlamaCppGgufExporter
                 report.Render());
 
         int tensorCount = written.Count;
-        if (tensorCount != 3 + physicalLayers * 12 + 2)   // token_embd + untied output head + position_embd + blocks + output_norm pair
+        // The head adds a tensor only when UNTIED (TiedHead omits it —
+        // llama.cpp reuses token_embd as the output projection).
+        int headTensors = llamaArch ? (tiedHead ? 0 : 1) : 1;
+        int expected = llamaArch
+            ? 2 + physicalLayers * 9 + headTensors   // token_embd + (untied head) + 9 per block + output_norm
+            : 5 + physicalLayers * 12;               // token_embd + output (always untied) + position_embd + 12 per block + output_norm pair
+        if (tensorCount != expected)
             throw new InvalidOperationException(
-                $"export self-check failed: wrote {tensorCount} tensors, expected {3 + physicalLayers * 12 + 2}");
+                $"export self-check failed: wrote {tensorCount} tensors, expected {expected}");
         return new LlamaCppGgufResult(fullPath, tensorCount, vocabSize, dim, heads,
             physicalLayers, context, ffn, new FileInfo(fullPath).Length);
     }
