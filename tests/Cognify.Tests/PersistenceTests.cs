@@ -179,16 +179,16 @@ public class PersistenceTests : IDisposable
         {
             mind.Ask("cats love to eat fish every day");
             mind.Ask("the mountain was covered in snow");
-            Assert.Equal(2, mind.SemanticMemory!.Store.Count);
+            Assert.Equal(2, mind.SemanticMemory()!.Store.Count);
             await mind.SaveAsync(_path);
         }
 
         using var restored = MindBuilder.Restore(_path);
-        Assert.Equal(2, restored.SemanticMemory!.Store.Count);
+        Assert.Equal(2, restored.SemanticMemory()!.Store.Count);
 
         // Vectors must survive: the neighbor search should still rank the
         // stored cat sentence above the unrelated mountain one.
-        var hits = restored.SemanticMemory.FindSimilar("cats and their fish", topK: 2);
+        var hits = restored.SemanticMemory().FindSimilar("cats and their fish", topK: 2);
         Assert.NotEmpty(hits);
         Assert.Contains("cats", hits[0].Entry.Text, StringComparison.OrdinalIgnoreCase);
     }

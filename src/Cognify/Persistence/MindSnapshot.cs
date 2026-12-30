@@ -75,6 +75,9 @@ public sealed class MindSnapshot
     /// <summary>Learning statistics.</summary>
     public LearningStatsDto Stats { get; set; } = new();
 
+    /// <summary>Attached micro-module names (round 30 extras).</summary>
+    public List<string> ExtraModules { get; set; } = new();
+
     /// <summary>Words the mind picked up from conversation (word, count, firstCycle, lastCycle).</summary>
     public List<string[]> LexiconEntries { get; set; } = new();
 
@@ -304,9 +307,10 @@ public sealed class MindSnapshot
         if (mind.SelfImprovement is { } si)
             snap.SelfImprovementJson = si.Serialize();
 
-        if (mind.SemanticMemory is { } semantic)
+        var semantic = mind.ModuleBy<Cognify.Core.ISemanticMemory>();
+        if (semantic is not null)
         {
-            foreach (var entry in semantic.Store.All())
+            foreach (var entry in semantic.AllEntries())
             {
                 snap.SemanticEntries.Add(new SemanticDto
                 {
@@ -320,12 +324,14 @@ public sealed class MindSnapshot
 
         snap.Sayings = mind.Phrases.All().ToList();
 
+        snap.ExtraModules = mind.ExtraModules.Names().ToList();
         return snap;
     }
 
     /// <summary>Applies this snapshot to a (newly built) mind.</summary>
     public void ApplyTo(Core.Mind mind)
     {
+        mind.ExtraModules.LoadFrom(ExtraModules);
         // The saved config is not applied wholesale (the mind may be rebuilt
         // with different module wiring), but personality traits and gender
         // identity are part of "who the mind is" — restore them from the
@@ -411,12 +417,13 @@ public sealed class MindSnapshot
             }, StyleNetworkJson, weight, LexiconEntries, LexiconSpoken);
         }
 
-        if (mind.SemanticMemory is { } semantic && SemanticEntries.Count > 0)
+        var semantic = mind.ModuleBy<Cognify.Core.ISemanticMemory>();
+        if (semantic is not null && SemanticEntries.Count > 0)
         {
             foreach (var entry in SemanticEntries)
             {
                 if (string.IsNullOrWhiteSpace(entry.Text) || entry.Vector.Count == 0) continue;
-                semantic.Store.Add(entry.Text, entry.Vector.ToArray(), entry.Tag);
+                semantic.AddEntry(entry.Text, entry.Vector.ToArray(), entry.Tag);
             }
         }
 

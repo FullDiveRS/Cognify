@@ -34,7 +34,7 @@ public sealed class CognitiveContext
     /// transcription of an audio clip, or a translation of foreign text into
     /// the mind's preferred language. Memory still records the raw original.
     /// </summary>
-    public string EffectiveContent { get; internal set; }
+    public string EffectiveContent { get; set; }
 
     /// <summary>Memories recalled this cycle (set by the memory module).</summary>
     public IReadOnlyList<MemoryRecord> Recalled { get; internal set; } = Array.Empty<MemoryRecord>();

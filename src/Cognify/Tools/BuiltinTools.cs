@@ -407,10 +407,9 @@ public static class BuiltinTools
     /// <summary>Registers clock, calculator, text-stats, random-number and unit-convert on the given registry.</summary>
     public static void RegisterAll(ToolRegistry registry)
     {
-        registry.Register(new ClockTool());
-        registry.Register(new CalculatorTool());
-        registry.Register(new TextStatsTool());
-        registry.Register(new RandomTool());
-        registry.Register(new UnitConversionTool());
+        // Round 30: registration MOVED to the extras micro modules;
+        // this re-assembles the same five tools from there so the
+        // builder wiring and old callers keep working unchanged.
+        Cognify.Core.AddonFactories.RegisterBuiltinTools(registry);
     }
 }

@@ -28,11 +28,16 @@ public sealed class Mind : IDisposable
     private readonly Stopwatch _clock = new();
     private int _cycles;
 
+    /// <summary>Micro modules registry (round 30):
+    /// mind.ExtraModules.WithCoinFlipper();</summary>
+    public ExtraModules ExtraModules { get; }
+
     internal Mind(MindConfig config, IEnumerable<ICognitiveModule> modules, int seed)
     {
         Config = config ?? throw new ArgumentNullException(nameof(config));
         Id = $"mind-{Guid.NewGuid():N}";
         _random = new Random(seed);
+        ExtraModules = new ExtraModules(this);
         NeuralLanguageModel = new TransformerLM(config.Transformer);
         _modules.AddRange(modules);
         foreach (var m in _modules) m.Attach(this);
@@ -44,9 +49,15 @@ public sealed class Mind : IDisposable
 
     /// <summary>The mind's display name.</summary>
     public string Name => Config.Name;
-    // ROUND 22: the fleet + its state, plus addon bookkeeping.
-    public Cognify.Fleet.FleetRunner Fleet { get; } = new();
+    // ROUND 22 fleet; ROUND 36: the runner is the core-owned MindFleet
+    // contract — the module CLASSES and the with_* builder surface live in
+    // Cognify.Extension.Addons (FleetMindBuilder), so a mind built without
+    // the addons carries an empty fleet, honestly.
+    public Cognify.Core.MindFleet Fleet { get; } = new();
     public Dictionary<string, object> FleetState { get; } = new();
+    /// <summary>ROUND 36 — the honest WithDepthDistillation build report
+    /// (null when the builder module was not used).</summary>
+    public string? DepthDistillationReport { get; set; }
     private readonly List<double> _confidenceLog = new();
     private readonly List<string> _toolLog = new();
 
@@ -115,11 +126,9 @@ public sealed class Mind : IDisposable
 
     /// <summary>ROUND 23 — the merged code capability's agent half
     /// (null until WithCode()/WithCodingAgent() is used).</summary>
-    public Cognify.CodingAgent.CodingAgentModule? CodingAgent => Module<Cognify.CodingAgent.CodingAgentModule>();
 
     /// <summary>ROUND 25 — the human-skills module (null until
     /// WithHumanSkills() is used).</summary>
-    public Cognify.Skills.HumanSkillsModule? Skills => Module<Cognify.Skills.HumanSkillsModule>();
 
     /// <summary>Reasoning module (null if reasoning is disabled).</summary>
     public ReasoningModule? Reasoning => Module<ReasoningModule>();
@@ -207,16 +216,13 @@ public sealed class Mind : IDisposable
     public Cognify.Audio.AudioModule? Hearing => Module<Cognify.Audio.AudioModule>();
 
     /// <summary>Semantic embeddings system (null if embeddings are disabled).</summary>
-    public Cognify.Embeddings.EmbeddingModule? SemanticMemory => Module<Cognify.Embeddings.EmbeddingModule>();
 
     /// <summary>Multilingual system (null if multilingual is disabled).</summary>
-    public Cognify.Multilingual.MultilingualModule? Languages => Module<Cognify.Multilingual.MultilingualModule>();
 
     /// <summary>Tool-use system (null if tools are disabled).</summary>
     public Cognify.Tools.ToolModule? Tools => Module<Cognify.Tools.ToolModule>();
 
     /// <summary>Code system (null if the code module is disabled).</summary>
-    public Cognify.Code.CodeModule? CodeEngine => Module<Cognify.Code.CodeModule>();
 
     /// <summary>Media generation system (null if generation is disabled).</summary>
     public Cognify.Generation.MediaGenerationModule? MediaGeneration => Module<Cognify.Generation.MediaGenerationModule>();
@@ -226,6 +232,10 @@ public sealed class Mind : IDisposable
 
     /// <summary>The last response produced by this mind.</summary>
     public MindResponse? LastResponse { get; private set; }
+
+    /// <summary>Bound .gguf model file for the mindbuilder tool's tensor
+    /// surgery (option 2). Set via MindBuilder.WithGgufModel(path).</summary>
+    public string? GgufModelPath { get; set; }
 
     /// <summary>
     /// The mind's trained vocabulary — sayings it learned through
@@ -450,6 +460,17 @@ public sealed class Mind : IDisposable
         _modules.OfType<T>().FirstOrDefault();
 
     /// <summary>Returns true if a module of the given type is attached.</summary>
+    /// <summary>Name-based capability check — true only for a REAL module
+    /// (the round-33 "addon missing" placeholder never matches).</summary>
+    public bool HasCapability(string capability) =>
+        _modules.Any(m => m.Name == capability);
+
+    /// <summary>Round 33: capability lookup by CONTRACT (any type, not just
+    /// ICognitiveModule) — how core reaches addon-provided services such as
+    /// Cognify.Core.ISemanticMemory without naming addon types.</summary>
+    public T? ModuleBy<T>() where T : class =>
+        _modules.OfType<T>().FirstOrDefault();
+
     public bool HasModule<T>() where T : class, ICognitiveModule =>
         _modules.OfType<T>().Any();
 
@@ -477,6 +498,25 @@ public sealed class Mind : IDisposable
         }
     }
 
+    /// <summary>Detaches a module by module name. Returns true if removed.</summary>
+    public bool DetachModule(string moduleName)
+    {
+        lock (_gate)
+        {
+            var m = _modules.FirstOrDefault(m => m.Name == moduleName);
+            return m is not null && _modules.Remove(m);
+        }
+    }
+
+    /// <summary>Returns a MindModifier bound to this already-built mind.
+    /// The modifier changes modules, personality, knowledge and transformer
+    /// tuning in place, with a report of every change:
+    /// <c>mind.Modify().SetTrait("Openness", 0.9).Apply()</c>.</summary>
+    public MindModifier Modify()
+    {
+        return new MindModifier(this);
+    }
+
     // ------------------------------------------------------------------
     // Round 10 cycle hooks — built-in fast paths and per-cycle bookkeeping
     // ------------------------------------------------------------------
@@ -497,11 +537,11 @@ public sealed class Mind : IDisposable
             Self.Register("recognize sounds I was trained on", new[] { "hear", "listen", "sound", "audio" }, 0.6);
         if (HasModule<Perception.VisionModule>())
             Self.Register("watch videos I was trained on", new[] { "watch", "video", "scene", "see" }, 0.6);
-        if (HasModule<Multilingual.MultilingualModule>())
+        if (HasCapability("multilingual"))
             Self.Register("speak other languages", new[] { "language", "translate", "speak", "japanese", "spanish" }, 0.55);
         if (HasModule<Tools.ToolModule>())
             Self.Register("use tools", new[] { "tool", "calculate", "search" }, 0.6);
-        if (HasModule<Code.CodeModule>())
+        if (HasCapability("code"))
             Self.Register("write code", new[] { "code", "program", "script" }, 0.55);
     }
 
@@ -1275,8 +1315,14 @@ public sealed class Mind : IDisposable
         int target = ResponseGovernor.TargetSentences(stimulus, Config.Conversational.Rate);
         // ROUND 22: fleet replies are exact artifacts (morse, numerals,
         // spelled words) — their punctuation is payload, not prose.
+        // Round 34: generated code is an artifact too — a scaffold's
+        // punctuation is payload, so the governor never trims the
+        // code-generation/code-analysis styles (it used to chop an
+        // agent-enriched scaffold down to its first "sentences").
         var isArtifact = (_cycleNote is not null && _cycleNote.StartsWith("fleet:", StringComparison.Ordinal))
-            || string.Equals(draft.StyleName, "coding-agent", StringComparison.OrdinalIgnoreCase);
+            || string.Equals(draft.StyleName, "coding-agent", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(draft.StyleName, "code-generation", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(draft.StyleName, "code-analysis", StringComparison.OrdinalIgnoreCase);
         var trimmed = isArtifact
             ? draft.Content
             : ResponseGovernor.Trim(draft.Content, target);
@@ -1522,6 +1568,16 @@ public sealed class Mind : IDisposable
         // the SHAPE of the conversation — not just isolated lines.
         TrackConversationTopic(stimulus);
 
+        // ROUND 35 — explicit tool call: @mindbuilder(...) is the model
+        // invoking its own modifier; it speaks before the modules run and
+        // they defer to an existing response.
+        if (MindTools.TryInvoke(this, stimulus.Content) is { } explicitCall &&
+            stimulus.Content.Contains("@mindbuilder", StringComparison.OrdinalIgnoreCase))
+        {
+            _cycleNote = "tool:" + explicitCall.Name;
+            ctx.Response = new ResponseDraft(explicitCall.Reply, 0.8, -1, "tool");
+        }
+
         foreach (var module in _modules.ToArray())
         {
             try
@@ -1533,6 +1589,16 @@ public sealed class Mind : IDisposable
                 ModuleError?.Invoke(this, new ModuleErrorEventArgs(module.Name, ex));
                 Stream?.Add("error", $"module '{module.Name}' failed: {ex.Message}");
             }
+        }
+
+        // ROUND 35 — implicit tool path: a modification-shaped ask that no
+        // module answered runs the mindbuilder tool instead of a fuzzy
+        // fallback ("add trait curiosity 0.9", "gguf scale norm 1.2").
+        if (ctx.Response is null &&
+            MindTools.TryInvoke(this, stimulus.Content) is { } toolCall)
+        {
+            _cycleNote = "tool:" + toolCall.Name;
+            ctx.Response = new ResponseDraft(toolCall.Reply, 0.8, -1, "tool");
         }
 
         bool usedFallback = ctx.Response is null;
@@ -2376,6 +2442,31 @@ public sealed class Mind : IDisposable
     /// Convenience: asks the mind a question in plain English (routed through
     /// the normal cognitive cycle so reasoning, memory and emotion all apply).
     /// </summary>
+    /// <summary>ROUND 34 — the Counterfactual Annealing Loop: alternate
+    /// adversarial falsification with temperature-scheduled compression so
+    /// a hypothesis set keeps improving instead of plateauing. The mind
+    /// seeds the loop with the candidate pool and the mode→verifier checks
+    /// (code execution, math/units, schema, rubric) and returns the
+    /// distilled report. See Core/CalLoop.cs for the two engineered
+    /// catches (probe collapse via avoid_modes, capped reheats).</summary>
+    public CalReport RunCounterfactualLoop(string task,
+        IReadOnlyDictionary<string, double> hypotheses,
+        IDictionary<CalProbeMode, Func<string, CalProbe, CalVerdict>>? verifiers = null,
+        int maxIterations = 6, int maxReheats = 2)
+    {
+        var cal = new CounterfactualAnnealingLoop
+        {
+            MaxIterations = maxIterations,
+            MaxReheats = maxReheats
+        };
+        foreach (var (candidate, utility) in hypotheses)
+            cal.Hypothesis(candidate, utility);
+        if (verifiers is not null)
+            foreach (var (mode, check) in verifiers)
+                cal.VerifyWith(mode, check);
+        return cal.Run(task);
+    }
+
     public MindResponse Ask(string question) =>
         Process(new Stimulus(question, StimulusKind.Text, 0.6));
 
@@ -3329,35 +3420,11 @@ public sealed class Mind : IDisposable
     /// Detects the language of a text. Throws when the multilingual module is
     /// not enabled and the mind is not lenient; in lenient mode null is returned.
     /// </summary>
-    public Cognify.Multilingual.LanguageGuess? DetectLanguage(string text)
-    {
-        var languages = Languages;
-        if (languages is null)
-        {
-            if (!Config.LenientMode)
-                throw new MindConfigurationException("Multilingual is not enabled; enable it with WithMultilingual().");
-            return null; // lenient: no detection without the module
-        }
-        return languages.Detect(text);
-    }
-
     /// <summary>
     /// Cosine similarity (0..1) between two texts using the mind's embedding
     /// model. Throws when embeddings are disabled and the mind is not lenient;
     /// in lenient mode 0 is returned.
     /// </summary>
-    public double SemanticSimilarity(string a, string b)
-    {
-        var embeddings = SemanticMemory;
-        if (embeddings is null)
-        {
-            if (!Config.LenientMode)
-                throw new MindConfigurationException("Embeddings are not enabled; enable them with WithEmbeddings().");
-            return 0; // lenient: no similarity signal without the module
-        }
-        return embeddings.Similarity(a, b);
-    }
-
     /// <summary>
     /// Advances background dynamics one tick: emotions decay, mood drifts,
     /// memories weaken, drives grow, goals may be spawned.
@@ -3403,7 +3470,9 @@ public sealed class Mind : IDisposable
         return new ResponseDraft(body, ctx.Recalled.Count > 0 ? 0.4 : 0.3, -1, "fallback");
     }
 
-    internal static string Truncate(string text, int max) =>
+    /// <summary>Shared text truncation helper (public since round 33: the
+    /// addon modules call it cross-assembly).</summary>
+    public static string Truncate(string text, int max) =>
         text.Length <= max ? text : text[..max] + "...";
 
     // ------------------------------------------------------------------

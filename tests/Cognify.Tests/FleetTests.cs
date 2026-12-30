@@ -1,4 +1,5 @@
 using Cognify.Core;
+using Cognify.Extension.Addons;
 using Cognify.Fleet;
 
 namespace Cognify.Tests;
@@ -6,17 +7,20 @@ namespace Cognify.Tests;
 /// <summary>
 /// ROUND 22 — the fleet: all fifty micro-modules, the stateful
 /// companions and the addons. See FEATURES3.md for the catalog.
+/// ROUND 36 — the fleet is an ADDON: the with_* surface lives on the
+/// addons MindBuilder (Cognify.Extension.Addons.FleetMindBuilder); the
+/// core MindBuilder builds fleet-free minds honestly.
 /// </summary>
 public class FleetTests
 {
-    private static Mind Build(params Func<MindBuilder, MindBuilder>[] mods)
+    private static Mind Build(params Func<FleetMindBuilder, FleetMindBuilder>[] mods)
     {
-        var b = MindBuilder.Create("fleet").WithMemory().WithReasoning().WithEmotions();
+        var b = FleetMindBuilder.Create("fleet").WithMemory().WithReasoning().WithEmotions();
         foreach (var m in mods) b = m(b);
         return b.Build();
     }
 
-    private static IEnumerable<(string Name, Func<MindBuilder, MindBuilder> With, string Input, string Expect)> Rows()
+    private static IEnumerable<(string Name, Func<FleetMindBuilder, FleetMindBuilder> With, string Input, string Expect)> Rows()
     {
         yield return ("rhyme", b => b.WithRhymeBook(), "rhyme with cat", "hat");
         yield return ("opposite", b => b.WithOpposites(), "what is the opposite of hot?", "cold");
@@ -75,7 +79,7 @@ public class FleetTests
     public void Fleet_Registry_Can_Hold_All_Fifty()
     {
         // Fifty distinct builder methods exist and all attach.
-        var all = MindBuilder.Create("all");
+        var all = FleetMindBuilder.Create("all");
         foreach (var (_, with, _, _) in Rows()) all = with(all);
         using var mind50 = all.Build();
         Assert.Equal(50, mind50.Fleet.Count);
@@ -88,7 +92,7 @@ public class FleetTests
     {
         foreach (var (name, with, input, expect) in Rows())
         {
-            using var mind = with(MindBuilder.Create("fleet")).Build();
+            using var mind = with(FleetMindBuilder.Create("fleet")).Build();
             var reply = mind.Observe(input).Content;
             Assert.True(reply.Contains(expect, StringComparison.OrdinalIgnoreCase),
                 $"{name}: got '{reply}', wanted '{expect}'");
@@ -164,7 +168,7 @@ public class FleetTests
     [Fact]
     public void Tool_Audit()
     {
-        using var mind = MindBuilder.Create("audit").WithMemory().WithReasoning().WithTools().Build();
+        using var mind = FleetMindBuilder.Create("audit").WithMemory().WithReasoning().WithTools().Build();
         mind.InvokeTool("clock", null);
         Assert.NotEmpty(mind.ToolAudit());
     }

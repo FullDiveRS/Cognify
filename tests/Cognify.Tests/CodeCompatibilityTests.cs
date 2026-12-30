@@ -127,12 +127,12 @@ public class CodeCompatibilityTests
             .WithCode(o => o.WithSqlDialect(SqlDialect.SqlServer))
             .Build();
 
-        var result = mind.CodeEngine!.Generate("recent orders", CodeRequestKind.Query, "sql");
+        var result = mind.CodeEngine()!.Generate("recent orders", CodeRequestKind.Query, "sql");
         Assert.Contains("SELECT TOP (100)", result.Source);
         Assert.Contains("SQL Server", result.Source);
 
         // Naming the engine in the request still wins over the configured default.
-        var mySql = mind.CodeEngine.Generate("recent orders from mysql", CodeRequestKind.Query, "sql");
+        var mySql = mind.CodeEngine().Generate("recent orders from mysql", CodeRequestKind.Query, "sql");
         Assert.Contains("LIMIT 100", mySql.Source);
     }
 
@@ -345,10 +345,10 @@ public class CodeCompatibilityTests
         using var mind = MindBuilder.Create("Coder").WithCode().Build();
         var response = mind.Ask("Query:\n~~~sql\nSELECT id FROM users; -- note\n~~~");
 
-        Assert.Equal(1, mind.CodeEngine!.SnippetsAnalyzed);
+        Assert.Equal(1, mind.CodeEngine()!.SnippetsAnalyzed);
         Assert.Equal("code-analysis", response.StyleName);
         Assert.Contains("sql", response.Content, StringComparison.OrdinalIgnoreCase);
-        Assert.Equal(0, mind.CodeEngine.RequestsHandled);
+        Assert.Equal(0, mind.CodeEngine().RequestsHandled);
     }
 
     [Fact]
@@ -358,8 +358,8 @@ public class CodeCompatibilityTests
         var text = "```python\ndef f():\n    return 1\n```\nand\n```javascript\nfunction g() { return 1; }\n```";
         mind.Ask(text);
 
-        Assert.Equal(2, mind.CodeEngine!.SnippetsAnalyzed);
-        Assert.Equal(0, mind.CodeEngine.RequestsHandled);
+        Assert.Equal(2, mind.CodeEngine()!.SnippetsAnalyzed);
+        Assert.Equal(0, mind.CodeEngine().RequestsHandled);
     }
 
     [Fact]
@@ -368,7 +368,7 @@ public class CodeCompatibilityTests
         using var mind = MindBuilder.Create("Coder").WithCode().Build();
         var response = mind.Ask("def add(a, b):\n    total = a + b\n    return total");
 
-        Assert.Equal(1, mind.CodeEngine!.SnippetsAnalyzed);
+        Assert.Equal(1, mind.CodeEngine()!.SnippetsAnalyzed);
         Assert.Contains("python", response.Content, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -377,8 +377,8 @@ public class CodeCompatibilityTests
     {
         using var mind = MindBuilder.Create("Coder").WithCode().Build();
         mind.Ask("what does this function do?\nwhy is it slow?\ncan you explain it?");
-        Assert.Equal(0, mind.CodeEngine!.SnippetsAnalyzed);
-        Assert.Equal(0, mind.CodeEngine.RequestsHandled);
+        Assert.Equal(0, mind.CodeEngine()!.SnippetsAnalyzed);
+        Assert.Equal(0, mind.CodeEngine().RequestsHandled);
     }
 
     [Fact]
@@ -392,7 +392,7 @@ public class CodeCompatibilityTests
 
         using var mind = MindBuilder.Create("Coder").WithCode().Build();
         mind.Ask("generate an image of a lighthouse");
-        Assert.Equal(0, mind.CodeEngine!.RequestsHandled);
+        Assert.Equal(0, mind.CodeEngine()!.RequestsHandled);
     }
 
     [Fact]
@@ -432,7 +432,7 @@ public class CodeCompatibilityTests
         using var mind = MindBuilder.Create("Coder").WithCode().Build();
         var response = mind.Ask("write a typescript function that sorts items");
 
-        Assert.Equal(1, mind.CodeEngine!.RequestsHandled);
+        Assert.Equal(1, mind.CodeEngine()!.RequestsHandled);
         Assert.Equal("code-generation", response.StyleName);
         Assert.Contains("export function", response.Content);
         Assert.Contains("TypeScript", response.Content);

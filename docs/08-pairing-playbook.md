@@ -1,84 +1,87 @@
-# 08 — Pairing playbook: combining features into working systems
+# 08 — Pairing playbook (C# edition)
 
 Single features are tools; pairs are workflows. Every pairing below
-names the exact members involved and why the combination beats either
-half alone. IDs (P1…P10) are stable — cross-reference them from other
-chapters.
+names the exact C# members involved and why the combination beats
+either half alone. IDs (P1…P10) are stable — cross-reference them from
+other chapters. The python fork implements the same pairings; see its
+edition of this chapter for python spellings.
 
 ## P1 — Multilingual × manners: register-correct replies
-**Members:** `enable_multilingual()` + `human_skills/manners`.
-Detected language decides the words; manners' `politeness_register`
-decides the register and `thanks_norm(culture)` the gratitude style.
-Train multilingual corpora, then let manners handle the formality layer
-the language model can't know.
+**Members:** `WithMultilingual()` + `Pack.Manners`.
+Detected language decides the words; manners' register decides the
+formality and per-culture thanks norms the gratitude style. Train
+multilingual corpora, then let manners handle the formality layer the
+language model can't know.
 
 ## P2 — Personality × empathy: validation without faking
-**Members:** `with_preset(...)` / `with_big_five(...)` + `empathy`.
+**Members:** `WithPersonality(...)` + `Pack.Empathy`.
 Empathy reads the USER's mood; personality constrains the MIND's tone.
-A calm_mentor preset with empathy's validate-then-help produces calm
-validation; a curious_child preset with the same mood reading produces
-gentle wonder instead. Same input, consistent-but-distinct voices.
+The same mood reading through different trait sets produces
+consistent-but-distinct voices — calm validation from calm traits,
+gentle wonder from curious ones.
 
-## P3 — Emotions × empathy × self_care: honest pacing
-**Members:** `with_emotions()` + `empathy` + `self_care`.
+## P3 — Emotions × empathy × self-care: honest pacing
+**Members:** `WithEmotions()` + `Pack.Empathy` + `Pack.SelfCare`.
 Emotions track the mind's own state; empathy reads the user's;
-self_care's `load_budget` refuses overload and `cooldown_note` paces
-intense cycles. Together: "I can tell this conversation is urgent
-(their mood) and I'm at capacity (my budget) — here's the split plan."
-No simulated feelings, just visible scheduling.
+self-care's load budget refuses overload and cooldown notes pace
+intense cycles. Together: "I can tell this is urgent (their mood) and
+I'm at capacity (my budget) — here's the split plan." No simulated
+feelings, just visible scheduling.
 
-## P4 — Intuition × deliberation × reasoning levels
-**Members:** `human_skills/intuition` + `deliberation` +
-`set_reasoning_level`.
-The System-1/System-2 handoff, wired to real budgets:
-`intuition.escalate(conf, stakes)` returning True →
-`mind.set_reasoning_level("high")` (budget 200) and run
-`deliberation.assumptions_of` + `steelman` before answering; low-stakes
-guesses stay at "low" (50). Calibration notes tell you when the ladder
-is tuned wrong.
+## P4 — Intuition × deliberation × thinking budgets
+**Members:** `Pack.Intuition` + `Pack.Deliberation` +
+`mind.SetThinkingBudget(...)`.
+The System-1/System-2 handoff, wired to real budgets: when
+intuition's escalate fires (high stakes or confidence below 0.6), bump
+`SetThinkingBudget(ThinkingLevel.High, 220)` and run deliberation's
+assumptions + steelman before answering; low-stakes guesses stay at
+`ThinkingLevel.Low`. Calibration notes tell you when the ladder is
+tuned wrong.
 
 ## P5 — Storytelling × audio × media: spoken mini-lessons
-**Members:** `storytelling` + `enable_audio()` / media generation.
-Arc a concept (`arc`, `explain_as_story`), render speech via the audio
-path, and the GIF/imaging codecs can visualize the arc frame-by-frame.
-Deterministic from the mind's seed.
+**Members:** `Pack.Storytelling` + `WithAudio()` / `WithMediaGeneration()`.
+Arc a concept, render speech via the audio path, and the GIF/imaging
+codecs can visualize the arc frame-by-frame. Deterministic from the
+mind's configuration.
 
-## P6 — Web × serendipity × tool_use: the research loop
-**Members:** `with_web_search()` + `serendipity` + `enable_tool_use()`.
-Serendipity's `wonder_prompt` / `connection_hunt` generate the queries
-no keyword list would; `search_web` / `explore_url` absorb the results
-into memory; a registered tool writes the findings into your notes
-system. `train_file` on the absorbed text moves it into instant
-knowledge, `train_deep_model` moves it into generalization.
+## P6 — Web × serendipity × tool use: the research loop
+**Members:** `WithWebSearch()` + `Pack.Serendipity` + `WithTools()`.
+Serendipity's wonder prompts / connection hunts generate the queries no
+keyword list would; search and auto-fetch absorb the results into
+memory; a registered tool writes the findings into your notes system.
+`TrainFile` on the absorbed text moves it into instant knowledge,
+`TrainDeepModel` moves it into generalization.
 
-## P7 — Vision × theory_of_mind × storytelling: explain the picture
-**Members:** `enable_vision()` + `theory_of_mind` + `storytelling`.
+## P7 — Vision × theory of mind × storytelling: explain the picture
+**Members:** `WithVision()` + `Pack.TheoryOfMind` + `Pack.Storytelling`.
 Vision produces the structural percept; ToM models what the VIEWER
 likely believes/sees; storytelling wraps the explanation in an arc.
 Use for tutoring materials and accessibility descriptions.
 
 ## P8 — Learning × goals × coaching × habits: the study partner
-**Members:** `with_learning()` + `with_goals()` + `coaching` + `habits`.
-Goals get progress from `report_learning` automatically as you train;
-habits' `detect_pattern` finds when you actually study;
-coaching's `check_in` phrases accountability from REAL goal state and
-REAL streaks — no fabricated encouragement. `progress_bar` renders
-honest arithmetic.
+**Members:** `WithLearning()` (self-learning) + `WithGoals()` +
+`Pack.Coaching` + `Pack.Habits`.
+Goals get progress automatically as you train; habits' pattern
+detection finds when you actually study; coaching's check-ins phrase
+accountability from REAL goal state and REAL streaks — no fabricated
+encouragement. Progress bars render honest arithmetic.
 
-## P9 — Coding agent × trust_building × journal: accountable automation
-**Members:** `enable_code()` agent + `trust_building` + the journal.
-Before running a task, `trust_building.promise(task)`; after
-`agent.run(...)` + journal review, `kept(task)` or `own_mistake(...)`
-with the fix. The ledger + journal reconstruct exactly what happened —
-trust as data, not vibes.
+## P9 — Coding agent × trust-building × journal: accountable automation
+**Members:** `WithCode()` + `WithCodingAgent()` + `Pack.TrustBuilding`
++ the journal.
+Before running a task, record the promise; after
+`Module<CodingAgentModule>().Addons.Agent.Run(...)` + journal review,
+mark it kept or own the mistake with the fix. The ledger + journal
+reconstruct exactly what happened — trust as data, not vibes.
 
 ## P10 — Export × persistence: deploy and keep learning
-**Members:** `export_gguf_llama_cpp` + `SqliteMindStore`.
+**Members:** `MindExporter.ExportGgufForLlamaCpp` +
+`SqliteMindStore` / `WithPersistence(...)`.
 Export the runnable GGUF for external serving (llama.cpp/Unsloth);
-keep the SQLite mind as the continuously-learning source of truth;
-re-export on a schedule. `read_gguf`/`diagnose_gguf` verify each
-artifact; `score_fluency` compares the served model's outputs against
-the living mind.
+keep the SQLite mind as the continuously-learning source of truth
+(auto-save every N cycles); re-export on a schedule.
+`GgufReader`/`GgufDiagnostics` verify each artifact; `ScoreFluency`
+compares the served model's outputs against the living mind.
 
 ## Pairing matrix (quick reference)
 
@@ -95,11 +98,11 @@ the living mind.
 
 ## Anti-pairings (what NOT to combine)
 
-- `humor.taste_check` failing + empathy's frustrated opener: never joke
-  into frustration — humor's timing_note exists for a reason.
-- `self_care.graceful_decline` + negotiation win-win: a declined overload
-  is not a negotiation; phase it, don't trade it.
-- `boundaries.scope_check` denying + diplomacy softening: boundaries are
+- A failed humor guard + empathy's frustrated opener: never joke into
+  frustration — humor's timing notes exist for a reason.
+- `Pack.SelfCare` graceful decline + negotiation win-win: a declined
+  overload is not a negotiation; phase it, don't trade it.
+- `Pack.Boundaries` scope denial + diplomacy softening: boundaries are
   policy; soften the WORDS, keep the NO.
-- Web absorption without `train_file`: fetched text in memory alone
+- Web absorption without `TrainFile`: fetched text in memory alone
   decays; knowledge needs the instant layer to stick.

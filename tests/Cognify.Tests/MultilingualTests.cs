@@ -137,7 +137,7 @@ public class MultilingualTests
         mind.Ask("hello");
         mind.Ask("what is the weather");
 
-        var languages = mind.Languages!;
+        var languages = mind.Languages()!;
         Assert.Equal("en", languages.LastLanguage);
         Assert.True(languages.LanguageCounts["en"] >= 2);
     }
@@ -151,7 +151,7 @@ public class MultilingualTests
 
         var response = mind.Ask("gracias");
         Assert.Contains("gracias", response.Content, StringComparison.OrdinalIgnoreCase);
-        Assert.Equal("es", mind.Languages!.LastLanguage);
+        Assert.Equal("es", mind.Languages()!.LastLanguage);
     }
 
     [Fact]
@@ -170,7 +170,7 @@ public class MultilingualTests
 
         // The translation of an unknown sentence stays original, so reasoning
         // sees the raw text; but the detection must have happened.
-        Assert.Equal("es", mind.Languages!.LastLanguage);
+        Assert.Equal("es", mind.Languages()!.LastLanguage);
         Assert.NotNull(response);
     }
 
@@ -179,7 +179,7 @@ public class MultilingualTests
     {
         using var mind = MindBuilder.Create("Polyglot").WithMultilingual().Build();
         mind.Ask("你好");
-        Assert.Equal("zh", mind.Languages!.LastLanguage);
+        Assert.Equal("zh", mind.Languages()!.LastLanguage);
     }
 
     [Fact]
@@ -187,6 +187,6 @@ public class MultilingualTests
     {
         using var mind = MindBuilder.Create("Polyglot").WithMultilingual().Build();
         mind.Process(Stimulus.Image("a red apple"));
-        Assert.Equal("??", mind.Languages!.LastLanguage);
+        Assert.Equal("??", mind.Languages()!.LastLanguage);
     }
 }

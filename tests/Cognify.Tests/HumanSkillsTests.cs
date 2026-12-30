@@ -22,7 +22,7 @@ public class HumanSkillsTests
     public void Builder_Wiring()
     {
         using var mind = MindBuilder.Create("A").WithHumanSkills().Build();
-        Assert.Equal(20, mind.Skills!.Pack.Names.Count);
+        Assert.Equal(20, mind.Skills()!.Pack.Names.Count);
     }
 
     [Fact]
@@ -221,7 +221,7 @@ public class HumanSkillsTests
     public void Module_Process_Traces_Mood()
     {
         using var mind = MindBuilder.Create("A").WithHumanSkills().Build();
-        var mod = mind.Skills!;
+        var mod = mind.Skills()!;
         Assert.Equal("human_skills", mod.Name);
         Assert.Equal(20, mod.Pack.Names.Count);
     }

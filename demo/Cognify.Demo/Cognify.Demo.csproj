@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Cognify\Cognify.csproj" />
+    <ProjectReference Include="..\..\src\Cognify.Extension.Addons\Cognify.Extension.Addons.csproj" />
   </ItemGroup>
 
   <PropertyGroup>

@@ -7,6 +7,8 @@ Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{365EE0A4-D07
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Cognify", "src\Cognify\Cognify.csproj", "{DF341F59-F87B-4391-92AF-4ECA711CC232}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Cognify.Extension.Addons", "src\Cognify.Extension.Addons\Cognify.Extension.Addons.csproj", "{A1B2C3D4-5E6F-4A7B-8C9D-0E1F2A3B4C5D}"
+EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "demo", "demo", "{FF50503A-BDA2-4AAC-AD5F-E3C6FC78352D}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Cognify.Demo", "demo\Cognify.Demo\Cognify.Demo.csproj", "{9E54B0AE-1EBD-4CFD-947F-21D9818B6BD2}"
@@ -42,6 +44,10 @@ Global
 		{7366B7B0-B34D-46E7-A729-4EEA1117E264}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{7366B7B0-B34D-46E7-A729-4EEA1117E264}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{7366B7B0-B34D-46E7-A729-4EEA1117E264}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A1B2C3D4-5E6F-4A7B-8C9D-0E1F2A3B4C5D}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A1B2C3D4-5E6F-4A7B-8C9D-0E1F2A3B4C5D}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A1B2C3D4-5E6F-4A7B-8C9D-0E1F2A3B4C5D}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A1B2C3D4-5E6F-4A7B-8C9D-0E1F2A3B4C5D}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(NestedProjects) = preSolution
 		{DF341F59-F87B-4391-92AF-4ECA711CC232} = {365EE0A4-D07C-4E3E-A58A-AE35344850A7}
