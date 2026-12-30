@@ -1,77 +1,59 @@
-# 04 — Senses and media in depth
+# 04 — Senses and media in depth (C# edition)
 
 Everything the mind can perceive and produce beyond text. All names are
-real; capabilities attach via `MindBuilder.enable_*()`.
+real types under `src/Cognify/` (Senses/, Perception/, Generation/,
+Imaging/, Music/, Audio/).
 
-## Vision (`enable_vision()`)
+## Vision (`WithVision()`)
 
-`VisionCapability` perceives images: dimensions, palette, brightness,
-edge density, object mentions. Feed it image bytes/paths through a
-stimulus; the percept lands in the cycle like any other input, and
-descriptions flow into memory. A pluggable backend interface lets a real
-vision model take over detection when you provide one; without a
-backend, the local analytical path still produces honest structural
-percepts. **Pairing:** vision percepts + human_skills/theory_of_mind →
-"what might the viewer believe about this image?" (08-P7).
+Perceives images and video: `mind.See(...)`, `mind.LookAtImage(...)`,
+`mind.LookAtVideo(...)` produce structural percepts — dimensions,
+palette, brightness, edge density, object mentions — that land in the
+cycle like any other input and flow into memory. **Pairing:** vision
+percepts + theory-of-mind → "what might the viewer believe about this
+image?" (08-P7).
 
-## Audio (`enable_audio()`)
+## Audio (`WithAudio()`)
 
-`AudioCapability` handles speech/audio stimuli — real WAV synthesis for
-spoken output lives in the media generation capability; the audio
-capability perceives sound inputs (and synthesizes speech audio when a
-backend is provided). **Pairing:** TTS output + storytelling's arcs =
+`mind.Hear(...)` perceives sound inputs; the generation side renders
+speech audio. Audio manipulation is real: `mind.EditAudio(...)` applies
+edits, `mind.SeparateAudio(...)` splits sources, `mind.DescribeVoice(...)`
+characterizes a voice. **Pairing:** TTS output + storytelling's arcs =
 spoken mini-lessons (08-P5).
 
-## Media generation (`enable_media_generation()`)
+## Media generation (`WithMediaGeneration()`, `WithMusic()`)
 
-`MediaGenerationCapability` produces image/video **specs** and real
-synthesized speech audio (WAV). A `MediaBackend` interface marks where a
-real generator plugs in; the spec layer is fully functional offline —
-every spec is structured, saveable and deterministic from the mind's
-seed. **Pairing:** media specs + coaching's progress bars for visual
-study materials (08-P8).
+`Generation/` produces image/video **specs** and synthesized speech
+(WAV); a pluggable backend interface marks where a real generator plugs
+in, while the spec layer is fully functional offline — structured,
+saveable, deterministic from the mind's configuration. `Music/` ships
+scale/structure-aware melody specs riding the same pipeline.
+**Pairing:** media specs + coaching's progress bars for visual study
+materials (08-P8); music + emotions — pick scales by current valence.
 
-## Imaging & codecs (`cognify_media`)
+## Imaging & codecs (`Imaging/`)
 
-The `cognify_media` tree ships real image tooling: JPEG and GIF codecs
-(with tests in `tests/`), an imaging pipeline (resize, palette, crop)
-and a working GIF encoder — the mind can build animations from generated
-frames, which is how the media capability's video specs become actual
-files. **Pairing:** GIF codec + storytelling: render a story arc frame
-by frame.
-
-## Music (`enable_media_generation()` media family)
-
-Music specs (scale/structure aware) ride the same generation capability:
-melody specs are deterministic from seed and can be rendered through the
-audio path. **Pairing:** music + emotions — pick scales by current
-valence.
+Real image tooling: JPEG and GIF codecs, resize/palette/crop, and a
+working GIF encoder — the mind can build animations from generated
+frames, which is how video specs become actual files. **Pairing:**
+GIF codec + storytelling: render a story arc frame by frame.
 
 ## The senses' common contract
 
-Every sense capability implements `can_handle(stimulus)` →
-`handle(stimulus)` → `Percept` with a `modality`, `confidence` and
-`attributes`. Percepts are the currency of the perceive phase — new
-senses you write yourself plug into the same contract
-(`with_capability(...)` accepts any `Capability` subclass).
+Every sense capability implements can-handle → handle → `Percept` with
+a modality, confidence and attributes. Percepts are the currency of the
+perceive phase — your own senses plug into the same contract via
+`WithModule(...)` / the capability interfaces.
 
-## Writing your own capability
+## Writing your own module
 
-```python
-from cognify.capabilities.base import Capability, Percept
+```csharp
+using Cognify.Core;
 
-class DiaryCapability(Capability):
-    name = "diary"
-    phase = "perceive"
-
-    def can_handle(self, stimulus, ctx=None):
-        return bool(getattr(stimulus, "text", ""))
-
-    def handle(self, stimulus, ctx=None):
-        return Percept(modality="diary", description="observed",
-                       confidence=0.5, attributes={})
-
-mind = MindBuilder("d").with_capability(DiaryCapability()).build()
+var mind = new MindBuilder("d")
+    .WithModule(new DiaryModule())      // your CognitiveModuleBase subclass
+    .Build();
 ```
 
-That is the whole contract — the mind will call it every cycle.
+Subclass the module base, decide what stimuli you handle, and return a
+percept — the mind will call you every cycle.

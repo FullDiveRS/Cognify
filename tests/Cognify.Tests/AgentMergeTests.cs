@@ -27,7 +27,7 @@ public class AgentMergeTests
         using var mind = CodeMind();
         Assert.NotNull(mind.Module<CodeModule>());
         Assert.NotNull(mind.Module<CodingAgentModule>());
-        Assert.NotNull(mind.CodingAgent);
+        Assert.NotNull(mind.CodingAgent());
     }
 
     [Fact]
@@ -51,7 +51,7 @@ public class AgentMergeTests
     [Fact]
     public void Agent_Mode_Full_Loop()
     {
-        var agent = CodeMind().CodingAgent!;
+        var agent = CodeMind().CodingAgent()!;
         var run = agent.RunTask("write a class that counts words", 1);
         var joined = string.Join(" | ", run.Steps);
         Assert.StartsWith("plan:", joined);
@@ -88,7 +88,7 @@ public class AgentMergeTests
     [Fact]
     public void Patch_Journal_Records_Runs()
     {
-        var agent = CodeMind().CodingAgent!;
+        var agent = CodeMind().CodingAgent()!;
         agent.RunTask("write a function that greets", 1);
         agent.RunTask("write a script that converts csv", 2);
         Assert.Equal(2, agent.Addons.Journal.Size);
@@ -100,7 +100,7 @@ public class AgentMergeTests
     [Fact]
     public void Workspace_Map_Tracks_Files()
     {
-        var agent = CodeMind().CodingAgent!;
+        var agent = CodeMind().CodingAgent()!;
         agent.RunTask("write a class that parses json", 1);
         var summary = agent.Addons.Workspace.Summary();
         Assert.Contains("ParsesJson.py", summary);

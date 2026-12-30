@@ -1,120 +1,98 @@
-# 03 — Core features in depth
+# 03 — Core features in depth (C# edition)
 
-The always-on cognition of a Mind. Every section names the real class,
-the real methods, and one pairing pointer (→ chapter 08).
+The always-on cognition of a `Cognify.Core.Mind`. Every section names
+the real C# member; pairing pointers go to chapter 08.
 
-## Personality (`mind.personality`)
+## Personality (`mind.Personality`, builder `WithPersonality`)
 
-Big-five style traits (openness, conscientiousness, extraversion,
-agreeableness, neuroticism) that shape reply tone, risk appetite and
-phrasing. Set them three ways:
+Big-five traits (openness, conscientiousness, extraversion,
+agreeableness, neuroticism) shaping reply tone, risk appetite and
+phrasing. The C# idiom is options-style:
 
-```python
-from cognify import MindBuilder
-
-# named presets: calm_mentor, curious_child, focused_analyst, resilient_optimist
-mind = MindBuilder("a").with_preset("focused_analyst").build()
-mind2 = MindBuilder("b").with_random_personality(seed=7).build()  # seeded drift
-mind3 = (MindBuilder("c").with_big_five(openness=0.9, conscientiousness=0.4,
-                                        extraversion=0.5, agreeableness=0.6,
-                                        neuroticism=0.2).build())
+```csharp
+var mind = new MindBuilder("a")
+    .WithPersonality(p => p.Traits(openness: 0.9, extraversion: 0.7))
+    .Build();
+Console.WriteLine(mind.DescribeSelf());
 ```
 
-`describe_self()` returns the mind's self-description in its own voice.
-Personality is read by the composer for tone and by human_skills/empathy
-for opener choice. **Pairing:** with `enable_human_skills()` the empathy
+`Personality/PersonalityModule.cs` + `BigFiveTraits.cs` hold the model.
+Personality is read by the composer for tone and by the empathy skill
+for opener choice. **Pairing:** with `WithHumanSkills()` the empathy
 module's mood openers ride on top of the personality's tone (08-P2).
 
-## Memory (`mind.memory` — AssociativeMemory)
+## Memory (`mind.Memory` — AssociativeMemory)
 
 Short-term + associative store with importance weighting and decay.
-Records are added automatically on every cycle and by `teach()`;
-`mind.memory` gives you recall queries, capacity via
-`with_memory_capacity(n)`, and decay behavior on `Mind.Tick()`.
-**Pairing:** trust_building's promise ledger persists naturally through
-the store (08-P9); memories are retrieved during the cycle's recall step
-and quoted by the composer.
+Records are added automatically on every cycle and by `mind.Teach(...)`
+/ `mind.Train(...)`; `Mind.Tick()` applies decay. Retrieved during the
+recall step and quoted by the composer. **Pairing:** trust-building's
+promise ledger persists naturally through the store (08-P9).
 
-## Emotions (`mind.emotions` — EmotionalState)
+## Emotions (`mind.Emotions` — EmotionalState)
 
-Current mood with valence/arousal, updated from stimulus text and decayed
-by `Mind.Tick()`. `mind.feeling()` reports it in words;
-`with_emotion_sensitivity(x)` tunes how strongly text moves it.
-**Pairing:** human_skills/empathy reads the *user's* mood from text while
-emotions tracks the *mind's* state — together they give validation-first
-replies that don't fake the mind's own feelings (08-P3).
+`Emotions/EmotionalState.cs` + `MoodEngine.cs` + `SlowMood.cs` track
+current mood (fast state + slow mood), updated from stimulus text and
+decayed by `Tick()`. Impulse responses (`ImpulseResponses.cs`) give
+quick reactive flavor. **Pairing:** human-skills empathy reads the
+USER's mood from text while Emotions tracks the MIND's state — together
+they give validation-first replies that don't fake feelings (08-P3).
 
-## Reasoning (`set_reasoning_level`, `reasoning_options`)
+## Reasoning and thinking budgets
 
-A real inference engine with levels `low → medium → high → veryhigh →
-max` (token budgets 50/100/200/300/400), a ceiling
-(`ReasoningCeiling.ONLY5` style), `max_inference_depth`, and induction
-(`allow_induction`, `induction_threshold`). Control it live:
+`WithReasoning()` + `WithThinking()` enable the reasoning stack
+(`Reasoning/`, `Thinking/`). Control depth and spend:
 
-```python
-mind.set_reasoning_level("high")
-mind.set_reasoning_budget(150)
-print(mind.reasoning_tokens_for("why did the build fail?"))
-print(mind.last_thoughts)          # the trace of the last cycle
+```csharp
+mind.SetThinkingBudget(ThinkingLevel.High, 220);
+mind.SetInduction(true);            // induction (generalizing from examples)
 ```
 
-`mind.cot(question)` runs an explicit chain-of-thought. **Pairing:**
-intuition→deliberation handoff from human_skills maps directly onto
-level bumping: escalate("high") → set_reasoning_level("high") (08-P4).
+`ThinkingLevel.Low / Medium / High / VeryHigh / Max` are the spend
+levels; induction has its own switch. The reasoning trace of the last
+cycle is available for debugging why a reply came out the way it did.
+`mind.Ask(question)` runs the full question-answering path.
+**Pairing:** intuition→deliberation handoff from human-skills maps onto
+thinking-level bumping (08-P4).
 
-## Goals (`mind.goals` — GoalManager)
+## Goals (`mind.Goals` — GoalManager)
 
-Active goals with progress; `report_learning(n)` is fed automatically by
-`teach()`/`train()` so studying advances goals. Configure with
-`with_goals(...)`. **Pairing:** coaching's check-ins and habits' streaks
-consume goal state to phrase accountability honestly (08-P8).
+Active goals with progress; training reports learning automatically so
+studying advances goals (`WithGoals()`). **Pairing:** coaching's
+check-ins and habits' streaks consume goal state to phrase
+accountability honestly (08-P8).
 
-## Thinking budget (`set_thinking_budget`, `thinking_tokens_for`)
+## Learning — three systems
 
-A separate budget for the thinking layer, independent from reasoning
-level — spend more on hard prompts, cap it for latency. `mind.cot` and
-the engine both respect it.
+1. **Instant layer** — `Train` / `TrainAll` / `TrainFile` facts, sayings
+   and the number line (chapter 02).
+2. **Self-learning** — `SelfLearningModule` + `SelfImprovementModule`
+   grade spoken replies from implied feedback and feed the hybrid
+   engine; `mind.Reinforce(...)` is the explicit feedback hook.
+3. **Deep learning** — `TrainDeepModel` on the transformer (chapter 02)
+   plus `MicroNet` for tabular-ish tasks.
 
-## Learning (`with_learning`, `mind.learner`, `mind.improvement`)
+**Pairing:** learning + coaching: after each session, coach phrasing
+uses the graded history so encouragement reflects real progress (08-P8).
 
-Three learning systems:
+## Knowledge base and `Teach`
 
-1. **Instant layer** — `train`/`train_file` facts, sayings, number line
-   (chapter 02).
-2. **Self-learning** — the SelfImprovement loop grades spoken replies
-   from implied user feedback and feeds the hybrid engine
-   (`mind.feedback(...)`, `mind.self_improve()`).
-3. **Deep learning** — `train_deep_model` on the transformer (chapter 02)
-   plus the compact DeepNet/MicroNet nets for tabular-ish tasks.
-
-**Pairing:** learning + coaching: after each session, coach phrasing uses
-the learner's graded history so encouragement reflects real progress
-(08-P8).
-
-## Knowledge base (`mind.kb`) and the parser
-
-`mind.teach("birds are animals")` parses and stores facts and returns
-what was learned — duplicates are not re-added. The KB is consulted by
-the composer and by reasoning during recall. `train()` calls the same
-parser, which is why corpus files teach knowledge and conversation at
-once.
-
-## Arithmetic (`mind.arithmetic`)
-
-The number line taught by counting lines ("0, 1, 2, ..., 9") powers
-exact arithmetic answers — a deliberately symbolic path alongside the
-neural model, because learned counting beats hallucinated math.
+`mind.Teach("birds are animals")` parses and stores facts; duplicates
+are not re-added. The KB is consulted by the composer and by reasoning
+during recall — `Train()` calls the same parser, which is why corpus
+files teach knowledge and conversation at once.
 
 ## Web (opt-in)
 
-`with_web_search()` + `mind.search_web(query)` and
-`with_auto_web_fetch()` + `mind.explore_url(url)` bring the outside in,
-with `explore_max_pages` capping fetches. Web results land as percepts
-and memories like any other stimulus. **Pairing:** serendipity's
+`WithWebSearch()` + `WithAutoWebFetch()` bring the outside in; fetched
+pages become percepts and memories like any other stimulus, so web
+knowledge compounds with local training. **Pairing:** serendipity's
 adjacent-fact nudges can seed search queries for genuinely new angles
 (08-P6).
 
-## Events (`mind.events`)
+## Curiosity and the fleet
 
-A real event bus (`fact_learned` and cycle events) — subscribe to drive
-your own telemetry, logging or UI reactions without polling.
+`mind.CuriosityScanForTest(...)` scans skill coverage; the fifty-plus
+fleet skills are builder toggles (`WithRhymeBook()`, `WithSplitBill()`,
+…), and `mind.RegisterSkill(...)` adds skills at runtime. The fleet is
+the same catalog as the python fork's 50-module set — chapter 06.

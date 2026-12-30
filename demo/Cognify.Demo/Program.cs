@@ -120,7 +120,7 @@ internal static class Program
         double far = mind.SemanticSimilarity("the cat sat on the mat", "quarterly revenue grew by twelve percent");
         Console.WriteLine($"  similarity(\"the cat sat on the mat\", \"a cat sat on a mat\") = {close:0.000}");
         Console.WriteLine($"  similarity(\"the cat sat on the mat\", \"quarterly revenue grew...\") = {far:0.000}");
-        var neighbors = mind.SemanticMemory!.FindSimilar("cats and fish", topK: 1);
+        var neighbors = mind.SemanticMemory()!.FindSimilar("cats and fish", topK: 1);
         if (neighbors.Count > 0)
             Console.WriteLine($"  most similar stored input: \"{neighbors[0].Entry.Text}\" ({neighbors[0].Similarity:P0})\n");
 
@@ -210,14 +210,14 @@ internal static class Program
         mind.SaveAsync().GetAwaiter().GetResult();
         Console.WriteLine($"  saved '{mind.Name}' to aria.mind.db " +
                           $"({mind.Knowledge.FactCount} facts, {mind.Memory!.Counts.LongTerm} long-term memories, " +
-                          $"{mind.SemanticMemory!.Store.Count} semantic vectors)");
+                          $"{mind.SemanticMemory()!.Store.Count} semantic vectors)");
 
         using var revived = MindBuilder.Restore("aria.mind.db");
         var revivedAnswer = revived.Ask("what is a bird?");
         Console.WriteLine($"  restored mind '{revived.Name}' answered: {FirstSentence(revivedAnswer.Content)}");
         Console.WriteLine($"  (knowledge intact: {revived.Knowledge!.FactCount} facts, " +
                           $"learning intact: {revived.Learning!.Stats.TrainingSteps} training steps, " +
-                          $"semantic memory intact: {revived.SemanticMemory!.Store.Count} vectors)\n");
+                          $"semantic memory intact: {revived.SemanticMemory()!.Store.Count} vectors)\n");
 
         // ------------------------------------------------------------------
         // 16. Interactive chat - your turn.
@@ -288,7 +288,7 @@ internal static class Program
 
                 case "/similar" when parts.Length > 1:
                 {
-                    var hits = mind.SemanticMemory!.FindSimilar(parts[1], topK: 3);
+                    var hits = mind.SemanticMemory()!.FindSimilar(parts[1], topK: 3);
                     if (hits.Count == 0) Console.WriteLine("aria> nothing semantically related stored yet.");
                     foreach (var (entry, similarity) in hits)
                         Console.WriteLine($"aria> {similarity:P0}  \"{entry.Text}\"");
@@ -320,7 +320,7 @@ internal static class Program
                     Console.WriteLine($"aria> emotions: {mind.EmotionalState?.Describe() ?? "n/a"}");
                     Console.WriteLine($"aria> personality: {mind.Personality?.Describe() ?? "n/a"}");
                     Console.WriteLine($"aria> cycles: {mind.CycleCount}, facts: {mind.Knowledge?.FactCount ?? 0}");
-                    Console.WriteLine($"aria> language: {mind.Languages?.LastLanguage ?? "n/a"}, tools: {mind.Tools?.Registry.Count ?? 0}, " +
+                    Console.WriteLine($"aria> language: {mind.Languages()?.LastLanguage ?? "n/a"}, tools: {mind.Tools?.Registry.Count ?? 0}, " +
                                       $"scenes seen: {mind.Vision?.ScenesSeen ?? 0}");
                     break;
 

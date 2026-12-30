@@ -31,7 +31,11 @@ public class MindBuilderTests
     public void WithAllModules_AttachesAllCapabilities()
     {
         using var mind = MindBuilder.Create("Full").WithAllModules().Build();
-        Assert.Equal(20, mind.Modules.Count); // the 19 capabilities + the self-improvement module riding on learning
+        // ROUND 36: human_skills rides WithAllModules again (round-33 drift
+        // fixed) — the 20 capabilities + the self-improvement module riding
+        // on learning.
+        Assert.Equal(21, mind.Modules.Count);
+        Assert.True(mind.HasModule<Cognify.Skills.HumanSkillsModule>());
         Assert.True(mind.HasModule<Cognify.Emotions.EmotionModule>());
         Assert.True(mind.HasModule<Cognify.Reasoning.ReasoningModule>());
         Assert.True(mind.HasModule<Cognify.Thinking.ThinkingModule>());

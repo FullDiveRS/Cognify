@@ -1,100 +1,88 @@
-# 07 — The twenty human-like skill modules in depth
+# 07 — The twenty human-like skill modules in depth (C# edition)
 
-Round 25's `human_skills` capability (`enable_human_skills()`): twenty
-modules modeling human skills, python `cognify/capabilities/human_skills.py`,
-C# `src/Cognify/Skills/HumanSkills.cs`. Access: `cap.pack.<module>` on
-python, `mind.Skills.Pack.<Module>` on C#. Full catalog with per-method
-checks lives in `HUMANSKILLS.md`; this chapter adds the usage depth.
+`WithHumanSkills()` on the builder enables the twenty human-like skill
+modules — C# `src/Cognify/Skills/HumanSkills.cs`, namespace
+`Cognify.Skills`. Access: `mind.Skills.Pack.<Module>` (PascalCase:
+`Pack.Empathy`, `Pack.Intuition`, `Pack.Mentor`, …). The full catalog
+with per-method checks lives in `HUMANSKILLS.md`; this chapter adds the
+usage depth. Method names are PascalCase mirrors of the python fork.
 
 ## Reading people
 
-**empathy** — `read_mood(text)` returns `(mood, why)` from wording cues
-(repetition, punctuation, worry words): frustrated / confused / grateful /
-anxious / neutral. `validate_then_help(text, help)` renders the
-validation-first reply. The mood is honest about being heuristic — the
-`why` names the cue.
+**Empathy** — `ReadMood(text)` returns the mood and why it was inferred
+(frustrated / confused / grateful / anxious / neutral) from wording
+cues; `ValidateThenHelp(text, help)` renders the validation-first reply.
+The mood is honest about being heuristic — the `why` names the cue.
 
-**theory_of_mind** — `infer_intent(question)` models the asker by
-question FORM: how→steps, why→cause, can-you→request (politeness
-wrapper). `knowledge_state(known_topics, q)` decides "build on it" vs
-"new territory".
+**TheoryOfMind** — models the asker by question FORM: how→steps,
+why→cause, can-you→request (politeness wrapper); the knowledge-state
+check decides "build on it" vs "new territory".
 
-**common_sense** — `check(text)` scans claims against everyday priors
-(gravity, melting, astronomy, turn-taking) and returns
-`(principle, why)` violations; `everyday_report(text)` speaks them.
-Priors are DATA — extend the table, don't fork the code.
+**CommonSense** — scans claims against everyday priors (gravity,
+melting, astronomy, turn-taking) and reports the violated principle with
+the why. Priors are DATA — extend the table, don't fork the code.
 
 ## Judging and deciding
 
-**intuition** — `fast_guess(pattern)` returns a LOW-confidence guess
-(0.55) with an explicit verify-me flag; `escalate(confidence, stakes)`
-sends anything high-stakes or below 0.6 to deliberation;
-`calibration_note()` reports hits/total.
+**Intuition** — fast guesses are LOW-confidence (0.55) with an explicit
+verify-me flag; `escalate` sends anything high-stakes or below 0.6 to
+deliberation; calibration notes report hits/total.
 
-**deliberation** — `tradeoff_table(options, criteria)` builds the matrix
-to fill; `assumptions_of(plan)` surfaces implicit assumptions ("deploy"
-assumes the build passes); `steelman(claim)` states the strongest
-opposing case.
+**Deliberation** — tradeoff tables to fill, implicit assumptions of a
+plan surfaced, and `steelman` states the strongest opposing case.
 
-**wisdom** — `second_order(action)`, `regret_check(choice)`,
-`longview_note(decision)`: effects-of-effects, reversibility preference,
-what compounds.
+**Wisdom** — second-order effects, regret checks (reversibility
+preference), longview notes (what compounds).
 
-**negotiation** — `interests_vs_positions(demands)` splits demands from
-underlying needs; `winwin(a, b)` phases the overlap; `batna_note(alts)`.
+**Negotiation** — interests vs positions, win-win phasing, BATNA notes.
 
 ## Speaking and teaching
 
-**diplomacy** — `soften` (blunt→tactful, content unchanged),
-`refuse_gracefully(request, why, alternative)`, `face_saving(correction)`.
+**Diplomacy** — soften (blunt→tactful, content unchanged), refuse
+gracefully with an alternative, face-saving corrections.
 
-**mentor** — `socratic(question)` asks before answering;
-`hint_ladder(problem)` never reveals the answer; `level_gauge(answers)`
-picks drills vs challenges.
+**Mentor** — socratic questions before answers, hint ladders that never
+reveal the answer, level gauges picking drills vs challenges.
 
-**storytelling** — `arc(points)`, `explain_as_story(concept, analogy)`,
-`hook_for(topic)`.
+**Storytelling** — arcs, explain-as-story, hooks.
 
-**humor** — `pun_on(topic)` (or honest silence), `taste_check(joke)` hard
-guard on sensitive topics, `timing_note(place)`.
+**Humor** — puns (or honest silence), a hard guard on sensitive topics,
+timing notes.
 
-**manners** — registers per context, `turn_taking_queue` (questions
-first), per-culture thanks norms.
+**Manners** — registers per context, turn-taking (questions first),
+per-culture thanks norms.
 
-**improvisation** — `yes_and`, `fill_gap` (placeholders always marked),
-`constraint_embrace`.
+**Improvisation** — yes-and, gap filling (placeholders always marked),
+constraint embracing.
 
 ## Working with yourself
 
-**self_care** — `load_budget(sizes, capacity)` refuses overload honestly;
-`graceful_decline(task)` proposes tomorrow/trim-scope;
-`cooldown_note(cycles)`.
+**SelfCare** — load budgets that refuse overload honestly, graceful
+declines proposing tomorrow/trim-scope, cooldown notes.
 
-**boundaries** — `scope_check(request)` with declared out-of-scope
-winning; `refuse_with_alternative`; `scope_statement()`.
+**Boundaries** — scope checks with declared out-of-scope winning,
+refusal with alternatives, scope statements.
 
-**trust_building** — promise ledger (`promise`/`kept`/`ledger()`),
-`confidence_calibrate(claim, evidence)` (0 sources → "I believe, not
-confirmed"), `own_mistake(error, fix)`.
+**TrustBuilding** — the promise ledger (promise/kept/ledger),
+confidence calibration (0 sources → "I believe, not confirmed"),
+owning mistakes with fixes.
 
-**habits** — `detect_pattern(events)`, `suggest_routine(pattern)`,
-`streak_report(days)` with honest trailing-run math.
+**Habits** — pattern detection, routine suggestions, streak reports
+with honest trailing-run math.
 
-**coaching** — `check_in(goal, days_since)`, `progress_bar(done, total)`,
-`plateau_advice(stuck_days)` (change ONE variable).
+**Coaching** — check-ins, progress bars (real arithmetic), plateau
+advice (change ONE variable).
 
-**collaboration** — `turn_map(speakers)`, `agreement_summary(discussion)`,
-`conflict_surface(a, b)`.
+**Collaboration** — turn maps, agreement summaries, conflict surfaces.
 
-**serendipity** — `adjacent_fact`, `wonder_prompt`, `connection_hunt`.
+**Serendipity** — adjacent facts, wonder prompts, connection hunts.
 
 ## The capability in the cycle
 
-`HumanSkillsCapability.perceive()` reads mood + commonsense hits from
-every text stimulus and returns a Percept with `attributes["mood"]` — so
-the composer and personality modules can consume the reading without
-calling the pack directly. In C#, `HumanSkillsModule.Process` does the
-same and exposes `LastMood` / `LastCommonSenseHits`.
+The human-skills capability reads mood + commonsense hits from every
+text stimulus in the perceive phase and exposes them (`LastMood`,
+`LastCommonSenseHits`) so the composer and personality modules can
+consume the reading without calling the pack directly.
 
 ## Extend, don't fork
 

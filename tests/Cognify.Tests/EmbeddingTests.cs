@@ -101,7 +101,7 @@ public class EmbeddingTests
         mind.Ask("cats love to eat fish all day");
         mind.Ask("the sky is blue and wide");
 
-        var semantic = mind.SemanticMemory!;
+        var semantic = mind.SemanticMemory()!;
         Assert.Equal(2, semantic.Store.Count);
 
         var neighbors = semantic.FindSimilar("cats and their fish", topK: 2);
@@ -119,7 +119,7 @@ public class EmbeddingTests
         mind.Ask("the quick brown fox jumps over the lazy dog");
         mind.Ask("the quick brown fox jumps over the lazy dog");
 
-        Assert.True(mind.SemanticMemory!.LastInputWasDuplicate,
+        Assert.True(mind.SemanticMemory()!.LastInputWasDuplicate,
             "an identical repetition should be flagged as a near-duplicate");
     }
 
@@ -131,7 +131,7 @@ public class EmbeddingTests
         var response = mind.Ask("kittens drink warm milk every evening");
 
         // Second cycle should have surfaced the first as a semantic neighbor.
-        Assert.True(mind.SemanticMemory!.Store.Count >= 2);
+        Assert.True(mind.SemanticMemory()!.Store.Count >= 2);
         Assert.NotNull(response);
     }
 

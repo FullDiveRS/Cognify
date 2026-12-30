@@ -735,3 +735,70 @@ RunAnalyzers=false). If the toolchain degrades again, the same repair
 commands are in this file's history. NEXT: the deeper social skills
 (persuasion-with-ethics, conflict mediation) or code the FEATURES4
 security family.
+
+## 2026-12-28 (round 36): the fleet is an addon — Add(ModuleName) on a .gguf + WithDepthDistillation
+
+Request: "move modules that aren't apart of Mindbuilder.cs (withlanguagebook
+and all the other as they are addons still) ... Move Fleet Modules to
+Cognify.ExtensitionAddons ... all fleet modules get moved to addons and will
+become Cogify.Extenstions.Addons MindBuilder's instead ... also make sure
+they are both fully in parity. also new module to main MindBuilder
+WithDepthDistillation, and for MindModifier it should be called
+"AddDepthDistillation" ... anything for modifying an existing gguf should
+have "Add(ModuleName)" for example "AddThinking" with the ceiling and stuff."
+
+THE FLEET MOVE: src/Cognify/Fleet/{Fleet,FleetText,FleetCalc,FleetFun}.cs
+(50 modules, namespace Cognify.Fleet kept) moved to
+Cognify.Extension.Addons/Fleet/. Core MindBuilder lost the _fleetModules
+field, all ~45 fleet With* methods and the Build-time Fleet.AddRange — the
+surface lives on the ADDONS MindBuilder:
+Cognify.Extension.Addons.FleetMindBuilder (wrapper around the core builder
+with pass-throughs for the majors + .Core escape hatch; Build() attaches
+the collected fleet). Core keeps only the contract: NEW
+Core/FleetContract.cs (IMicroFleetModule + MindFleet runner — the old
+Cognify.Fleet.FleetRunner is gone; MicroModule now implements the core
+interface), Mind.Fleet is the core-owned MindFleet, FleetState unchanged.
+A mind built without the addons is honest: Fleet.Count == 0, the band
+never consults the fleet, StatsSnapshot()["fleet_modules"] == 0.
+
+ADD(MODULENAME) (twin of python): NEW ModelMod/CapabilityTagModule +
+MindModifier Add* family — AddThinking(ThinkingLevel, ThinkingCeiling,
+int? budget) (the ceiling and stuff: exporter's exact cognify.thinking.*
+key dialect), AddReasoning, AddToolCalling (mindbuilder tool spec
+metadata: tool name, @mindbuilder(operation=...) format, operation menu),
+AddMemory, AddEmotions(intensity), AddPersonality(trait, value),
+AddGoals(...), AddLearning(rate), AddKnowledge(...), and the generic
+AddModule(name) with honest unknown/needs-arguments errors. Fail-fast
+CognifyException without a bound model file (mind edits stay With*).
+Report line: "[add_thinking] thinking tagged onto cognify.* metadata (...)"
+so the module name is IN the report (the old add-module form was
+unfindable by name). cognify.modules.added accumulates every Add*.
+
+DEPTH DISTILLATION: MindBuilder.WithDepthDistillation(corpus = null,
+teacherLoop = 4, studentLoop = 2, epochs = 2) — transformer config loop
+set to the STUDENT depth at config time; post-build the teacher pass
+labels the corpus (mind.Phrases when null), weight-tied fine-tune, honest
+report on the NEW Mind.DepthDistillationReport ("skipped — no corpus"
+when empty). MindModifier.AddDepthDistillation is the round-36 name;
+WithDepthDistillation stays as legacy alias.
+
+ALSO FIXED: (1) the round-33 drift — WithAllModules enables human_skills
+again (MindBuilderTests now expects 21 with the honest comment,
+ExportTests.Without_removes_previously_enabled_capabilities green);
+(2) the "[model-surgery]" report prefix was corrupted in round 35
+("…del-surgery]" — both Apply() and BuildToFile() searched a typo);
+(3) dead unreachable code after Describe()'s return.
+
+TESTS: NEW Round36Tests (15) — core fleet-free honesty, FleetMindBuilder
+attach + fleet band answers, Add* metadata dialect (ceiling/budget read
+back from the saved file), tool_calling spec, add_module by name,
+fail-fast without a bound file, surgery-prefix regression, distillation
+builder + rename + empty-pool skip. FleetTests ported to FleetMindBuilder
+(12/12). Suites green: 1077/1079 excluding the runtime-heavy classes
+(TrainingTests / ChatTrainingTests / DeepLearningTests / FinoNextTests —
+multi-hour runtimes this round, unchanged surfaces; round-36 touches none
+of them). Pre-existing (pristine-verified via the 3e6ed24 worktree):
+VocabularyTests flake + ImpulseTests.Shown_Interest (fails on pristine
+round-35) + TrainingTests.Describe_Leads_With_The_Meaning.
+
+Guide 20: docs/guides/20-fleet-addons-and-add-module.md (+ 00-index row).

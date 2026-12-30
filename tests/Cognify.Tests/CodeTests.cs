@@ -144,7 +144,7 @@ public class CodeTests
         using var mind = MindBuilder.Create("Coder").WithCode().Build();
         var response = mind.Ask("write a csharp class for a robot");
 
-        Assert.Equal(1, mind.CodeEngine!.RequestsHandled);
+        Assert.Equal(1, mind.CodeEngine()!.RequestsHandled);
         Assert.Contains("class", response.Content, StringComparison.OrdinalIgnoreCase);
         Assert.Equal("code-generation", response.StyleName);
     }
@@ -156,7 +156,7 @@ public class CodeTests
         var snippet = "Here is my code:\n```csharp\npublic class A {\n  // hello\n  public int X() { return 1; }\n}\n```";
         var response = mind.Ask(snippet);
 
-        Assert.Equal(1, mind.CodeEngine!.SnippetsAnalyzed);
+        Assert.Equal(1, mind.CodeEngine()!.SnippetsAnalyzed);
         Assert.Equal("code-analysis", response.StyleName);
         Assert.Contains("csharp", response.Content, StringComparison.OrdinalIgnoreCase);
     }
@@ -166,8 +166,8 @@ public class CodeTests
     {
         using var mind = MindBuilder.Create("Coder").WithCode().Build();
         mind.Ask("what is the capital of France?");
-        Assert.Equal(0, mind.CodeEngine!.RequestsHandled);
-        Assert.Equal(0, mind.CodeEngine.SnippetsAnalyzed);
+        Assert.Equal(0, mind.CodeEngine()!.RequestsHandled);
+        Assert.Equal(0, mind.CodeEngine().SnippetsAnalyzed);
     }
 
     [Fact]

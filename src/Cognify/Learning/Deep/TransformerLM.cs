@@ -239,7 +239,7 @@ public sealed record EvaluationResult(
 /// </summary>
 public sealed class TransformerLM
 {
-    private readonly TransformerConfig _cfg;
+    private TransformerConfig _cfg;
     private readonly object _gate = new();
     private readonly Random _rng;
     private readonly AdamOptimizer _adam = new();
@@ -470,6 +470,17 @@ public sealed class TransformerLM
     /// <summary>The model's architecture configuration.</summary>
     public TransformerConfig Config { get { lock (_gate) return _cfg; } }
 
+    /// <summary>Replaces the architecture configuration (MindModifier's
+    /// retune path). Applies to the NEXT training pass; architecture
+    /// changes need retraining to take full effect.</summary>
+    public void SetConfig(TransformerConfig config)
+    {
+        lock (_gate)
+        {
+            _cfg = config ?? new TransformerConfig();
+        }
+    }
+
     /// <summary>Vocabulary strings in id order (specials first: &lt;pad&gt;, &lt;unk&gt;,
     /// &lt;bos&gt;, &lt;eos&gt;) — used by the export pipeline to write tokenizer metadata.</summary>
     public IReadOnlyList<string> ExportVocab()
@@ -488,6 +499,19 @@ public sealed class TransformerLM
 
     /// <summary>How many sentences are waiting in the training buffer.</summary>
     public int BufferedSentences { get { lock (_gate) return _buffer.Count; } }
+
+    /// <summary>Replaces the observation buffer (round 31 depth distillation:
+    /// the distiller trains on the teacher's sentences alone, then restores
+    /// the model's own corpus).</summary>
+    public void ReplaceBuffer(IEnumerable<string> sentences)
+    {
+        lock (_gate)
+        {
+            _buffer.Clear();
+            foreach (var s in sentences ?? Array.Empty<string>())
+                _buffer.Enqueue(new BufferItem(s, null));
+        }
+    }
 
     /// <summary>Training epochs completed.</summary>
     public int EpochsTrained { get { lock (_gate) return _epochsTrained; } }
