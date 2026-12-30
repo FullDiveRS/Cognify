@@ -1,1 +1,0 @@
-user hello<eos>assistant
